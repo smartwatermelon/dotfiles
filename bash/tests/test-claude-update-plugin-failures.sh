@@ -115,6 +115,17 @@ else
   check "summary line names the failed plugin" "yes" "no"
 fi
 
+echo "Case: unparseable plugin list surfaces"
+junk_home="$(make_home junk "")"
+sed -i '' 's/^\[$/not json [/' "${junk_home}/.local/bin/claude"
+junk_rc=0
+junk_output="$(run_update "${junk_home}")" || junk_rc=$?
+if [[ "${junk_rc}" -ne 0 ]] && grep -q 'finished with failures:.*plugin list' <<<"${junk_output}"; then
+  check "malformed plugin list JSON returns non-zero" "yes" "yes"
+else
+  check "malformed plugin list JSON returns non-zero" "yes" "no"
+fi
+
 echo
 if [[ "${fail}" -eq 0 ]]; then
   echo "test-claude-update-plugin-failures: all cases passed"

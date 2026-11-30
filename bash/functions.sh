@@ -946,7 +946,7 @@ _claude_update() {
   if command -v jq &>/dev/null; then
     local plugin_list_json enabled_plugins
     plugin_list_json=$("${claude_bin}" plugin list --json 2>/dev/null)
-    if [[ -n "${plugin_list_json}" ]]; then
+    if [[ -n "${plugin_list_json}" ]] && jq -e 'type == "array"' >/dev/null 2>&1 <<<"${plugin_list_json}"; then
       # Plugins synced from the claude.ai account (scope "synced") have no
       # marketplace behind them, so `plugin update` always fails on them.
       # Claude Code refreshes them from claude.ai itself; name them and move on.
@@ -991,6 +991,7 @@ _claude_update() {
     fi
   else
     _notif "Warning: jq not installed, cannot enumerate enabled plugins to update"
+    failed_steps+=("plugin list (no jq)")
   fi
 
   # Update git-sourced Claude Code components (skills, hooks, etc.)
