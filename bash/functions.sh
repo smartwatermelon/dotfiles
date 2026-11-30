@@ -927,9 +927,10 @@ _claude_update() {
   fi
 
   # Update configured plugin marketplaces and enabled plugins.
-  # Best-effort — failure here does not affect the binary update result.
+  # Every step runs; any failure is collected and makes the function return 1.
   # Only enabled plugins are updated; disabled plugins are dead weight and
   # skipped to avoid churn on things that aren't in use.
+  local -a failed_steps=()
   _notif "Updating Claude Code marketplaces..."
   local marketplace_output marketplace_result
   marketplace_output=$("${claude_bin}" plugin marketplace update 2>&1)
@@ -939,6 +940,7 @@ _claude_update() {
     _notif "claude marketplace update completed"
   else
     _notif "claude marketplace update failed (exit ${marketplace_result})"
+    failed_steps+=("marketplace update")
   fi
 
   if command -v jq &>/dev/null; then
@@ -948,13 +950,21 @@ _claude_update() {
       # Plugins synced from the claude.ai account (scope "synced") have no
       # marketplace behind them, so `plugin update` always fails on them.
       # Claude Code refreshes them from claude.ai itself; name them and move on.
-      local enabled_plugins_raw synced_plugins_raw synced_plugin
-      enabled_plugins_raw=$(jq -r '.[] | select(.enabled == true and .scope != "synced") | .id' <<<"${plugin_list_json}" 2>/dev/null)
+      # "@builtin" plugins ship in the binary; no marketplace backs them,
+      # so `plugin update` says "not found".
+      local enabled_plugins_raw synced_plugins_raw builtin_plugins_raw skipped_plugin
+      enabled_plugins_raw=$(jq -r '.[] | select(.enabled == true and .scope != "synced" and (.id | endswith("@builtin") | not)) | .id' <<<"${plugin_list_json}" 2>/dev/null)
       synced_plugins_raw=$(jq -r '.[] | select(.enabled == true and .scope == "synced") | .id' <<<"${plugin_list_json}" 2>/dev/null)
+      builtin_plugins_raw=$(jq -r '.[] | select(.enabled == true and .scope != "synced" and (.id | endswith("@builtin"))) | .id' <<<"${plugin_list_json}" 2>/dev/null)
       if [[ -n "${synced_plugins_raw}" ]]; then
-        while IFS= read -r synced_plugin; do
-          _notif "  ${synced_plugin} skipped (synced from claude.ai, refreshed by Claude Code)"
+        while IFS= read -r skipped_plugin; do
+          _notif "  ${skipped_plugin} skipped (synced from claude.ai, refreshed by Claude Code)"
         done <<<"${synced_plugins_raw}"
+      fi
+      if [[ -n "${builtin_plugins_raw}" ]]; then
+        while IFS= read -r skipped_plugin; do
+          _notif "  ${skipped_plugin} skipped (built into the claude binary, no marketplace)"
+        done <<<"${builtin_plugins_raw}"
       fi
       enabled_plugins=()
       if [[ -n "${enabled_plugins_raw}" ]]; then
@@ -971,18 +981,20 @@ _claude_update() {
             _notif "  ${plugin} updated"
           else
             _notif "  ${plugin} update failed (exit ${plugin_result})"
+            failed_steps+=("plugin ${plugin}")
           fi
         done
       fi
     else
       _notif "Warning: could not list Claude Code plugins, skipping plugin updates"
+      failed_steps+=("plugin list")
     fi
   else
     _notif "Warning: jq not installed, cannot enumerate enabled plugins to update"
   fi
 
   # Update git-sourced Claude Code components (skills, hooks, etc.)
-  # Best-effort — failure here does not affect the binary update result.
+  # A failure here is recorded in failed_steps like the plugin steps above.
   local tools_script="${HOME}/.claude/scripts/update-tools.sh"
   if [[ -x "${tools_script}" ]]; then
     _notif "Updating Claude Code tools..."
@@ -994,10 +1006,17 @@ _claude_update() {
       _notif "claude tools update completed"
     else
       _notif "claude tools update failed (exit ${tools_result})"
+      failed_steps+=("tools update")
     fi
   fi
 
-  return "${binary_result}"
+  if [[ "${#failed_steps[@]}" -gt 0 ]]; then
+    local joined
+    joined=$(printf '%s, ' "${failed_steps[@]}")
+    _notif "claude update finished with failures: ${joined%, } (check log)"
+    return 1
+  fi
+  return 0
 }
 # Not exported - internal helper
 
