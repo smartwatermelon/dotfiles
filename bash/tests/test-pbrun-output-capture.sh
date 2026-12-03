@@ -225,7 +225,7 @@ while os.waitpid(pid, os.WNOHANG)[0] == 0:
 
   # Guard against a silently empty pty run: if spawning failed, every
   # expect_kv below would compare "" against "" for absent keys and pass.
-  if ! printf '%s\n' "${streamed_out}" | grep -qE '^rc_false='; then
+  if ! grep -qE '^rc_false=' <<<"${streamed_out}"; then
     echo "  FAIL: pty run produced no results (streaming branch untested)"
     fail=1
   else
@@ -249,7 +249,7 @@ while os.waitpid(pid, os.WNOHANG)[0] == 0:
     # buffered branch cannot demonstrate this; only the pty run can. Anchored
     # to a whole line so it matches tee's echo of the command output, not the
     # "clip_new=[NEW]" report line that is printed either way.
-    if printf '%s\n' "${streamed_out}" | grep -qE '^NEW'$'\r''?$'; then
+    if grep -qE '^NEW'$'\r''?$' <<<"${streamed_out}"; then
       check "command output is visible on the terminal" "yes" "yes"
     else
       check "command output is visible on the terminal" "yes" "no"

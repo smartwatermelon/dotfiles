@@ -148,7 +148,7 @@ gpush() {
     echo -e "${GREEN}[gpush]${NC} Created PR #${pr_number}"
   else
     # PR may already exist
-    if echo "${pr_output}" | grep -qi "already exists"; then
+    if grep -qi "already exists" <<<"${pr_output}"; then
       pr_number=$(gh pr view --json number -q .number 2>/dev/null)
       if [[ -n "${pr_number}" ]]; then
         echo -e "${BLUE}[gpush]${NC} PR #${pr_number} already exists, continuing"

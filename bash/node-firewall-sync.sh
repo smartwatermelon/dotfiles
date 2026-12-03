@@ -45,7 +45,7 @@ rc=0
 for path in "${cellar}"/*/bin/node; do
   [ -f "${path}" ] || continue
   is_node_path "${path}" || continue
-  if printf '%s\n' "${listed}" | grep -qxF -- "${path}"; then
+  if grep -qxF -- "${path}" <<<"${listed}"; then
     continue
   fi
   echo "node-firewall-sync: allowing ${path}"

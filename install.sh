@@ -362,7 +362,7 @@ if ! command -v pipx &>/dev/null; then
   _warn "pipx not found — skipping pipx packages"
   manual+=("Install pipx, then run: pipx install argcomplete")
 else
-  if pipx list --short 2>/dev/null | grep -q "^argcomplete "; then
+  if grep -q "^argcomplete " < <(pipx list --short 2>/dev/null); then
     _skip "pipx package already installed: argcomplete"
   elif [[ "${DRY_RUN}" == true ]]; then
     _dry "Would install pipx package: argcomplete"

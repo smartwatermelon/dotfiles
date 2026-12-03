@@ -87,7 +87,7 @@ trap_out=$(env -i PATH="/usr/bin:/bin:/opt/homebrew/bin" HOME="/tmp" \
     rm -rf \"\${_d}\"
   " 2>&1 || true)
 
-if printf '%s' "${trap_out}" | grep -q 'command not found'; then
+if grep -q 'command not found' <<<"${trap_out}"; then
   check "no 'command not found' from the inherited trap" "clean" "saw: ${trap_out}"
 else
   check "no 'command not found' from the inherited trap" "clean" "clean"

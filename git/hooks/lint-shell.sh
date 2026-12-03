@@ -49,7 +49,7 @@ for f in "$@"; do
   [[ -f "${f}" ]] || continue
 
   # Check if file has shebang but is missing +x
-  if head -n1 "${f}" 2>/dev/null | grep -qE '^#!/' && [[ ! -x "${f}" ]]; then
+  if grep -qE '^#!/' < <(head -n1 "${f}" 2>/dev/null) && [[ ! -x "${f}" ]]; then
     permission_errors+=("${f}")
   fi
 done

@@ -141,7 +141,7 @@ while read -r remote; do
   fi
 done < <(git -C "${REPO_ROOT}" remote || true)
 
-if git -C "${REPO_ROOT}" remote | grep -qx "origin"; then
+if grep -qx "origin" < <(git -C "${REPO_ROOT}" remote); then
   _pass "origin is present"
 else
   _fail "origin remote is missing"

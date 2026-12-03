@@ -50,15 +50,15 @@ check() {
       /bin/bash -c "source \"\${WRAP}\"; gh \"\$@\"" _ "$@" 2>&1)"
   fi
   rc=$?
-  if printf '%s' "${out}" | grep -qE 'bad substitution|command not found|invalid option|too old'; then
+  if grep -qE 'bad substitution|command not found|invalid option|too old' <<<"${out}"; then
     printf 'FAIL: %s (bash error)\n' "${desc}"
     printf '%s\n' "${out}" | head -3
     fail=1
-  elif [[ "${want}" == "ok" ]] && { [[ "${rc}" -ne 0 ]] || ! printf '%s' "${out}" | grep -q '^MOCK-GH '; }; then
+  elif [[ "${want}" == "ok" ]] && { [[ "${rc}" -ne 0 ]] || ! grep -q '^MOCK-GH ' <<<"${out}"; }; then
     printf 'FAIL: %s (exit %s, mock gh not reached)\n' "${desc}" "${rc}"
     printf '%s\n' "${out}" | head -3
     fail=1
-  elif [[ "${want}" == "blocked" ]] && { [[ "${rc}" -eq 0 ]] || ! printf '%s' "${out}" | grep -q '\[gh\] BLOCKED'; }; then
+  elif [[ "${want}" == "blocked" ]] && { [[ "${rc}" -eq 0 ]] || ! grep -q '\[gh\] BLOCKED' <<<"${out}"; }; then
     printf 'FAIL: %s (not blocked, exit %s)\n' "${desc}" "${rc}"
     fail=1
   else
