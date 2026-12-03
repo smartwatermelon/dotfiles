@@ -60,7 +60,7 @@ fi
 #   fix: resolve null-check regression     (unchanged, non-breaking)
 PATTERN='^(feat|fix|docs|style|refactor|test|chore|perf|ci|build|revert)(\([a-z0-9-]+\))?!?: .{1,}'
 
-if ! echo "${FIRST_LINE}" | grep -qE "${PATTERN}"; then
+if ! grep -qE "${PATTERN}" <<<"${FIRST_LINE}"; then
   echo "" >&2
   echo "🛑 COMMIT MESSAGE VALIDATION FAILED" >&2
   echo "" >&2

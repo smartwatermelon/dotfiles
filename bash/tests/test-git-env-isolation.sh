@@ -307,7 +307,7 @@ for test_name in "${guarded_tests[@]}"; do
       ;;
   esac
 
-  if "${GIT}" -C "${probe_root}" remote 2>/dev/null | grep -qx upstream; then
+  if grep -qx upstream < <("${GIT}" -C "${probe_root}" remote 2>/dev/null); then
     _fail "${test_name}: added an 'upstream' remote to the fixture repo"
   else
     _pass "${test_name}: no stray upstream remote"

@@ -128,7 +128,7 @@ run_hook "${REPO1}" "${PUSHED_SHA_1}" "${BIN1}"
 exit1=$?
 out1=$(cat "${WORKDIR}/out.log")
 
-if [[ ${exit1} -ne 0 ]] && echo "${out1}" | grep -q "failing CI check"; then
+if [[ ${exit1} -ne 0 ]] && grep -q "failing CI check" <<<"${out1}"; then
   echo "PASS: matching-SHA CI failures still hard-block"
 else
   echo "FAIL: matching-SHA CI failures did not block as expected (exit=${exit1})"
@@ -136,7 +136,7 @@ else
   fail=1
 fi
 
-if echo "${out1}" | grep -qi "not the commit\|stale"; then
+if grep -qi "not the commit\|stale" <<<"${out1}"; then
   echo "FAIL: matching-SHA case incorrectly labeled as stale"
   fail=1
 else
@@ -174,7 +174,7 @@ else
   fail=1
 fi
 
-if echo "${out2}" | grep -qi "not the commit you're\|currently on the remote"; then
+if grep -qi "not the commit you're\|currently on the remote" <<<"${out2}"; then
   echo "PASS: stale-SHA case message explicitly disclaims staleness"
 else
   echo "FAIL: stale-SHA case message does not explain staleness"
@@ -203,7 +203,7 @@ run_hook "${REPO3}" "${PUSHED_SHA_3}" "${BIN3}"
 exit3=$?
 out3=$(cat "${WORKDIR}/out.log")
 
-if [[ ${exit3} -eq 0 ]] && ! echo "${out3}" | grep -q "PROTOCOL 4 CHECKPOINT"; then
+if [[ ${exit3} -eq 0 ]] && ! grep -q "PROTOCOL 4 CHECKPOINT" <<<"${out3}"; then
   echo "PASS: clean CI (matching SHA) does not trigger Protocol 4 checkpoint"
 else
   echo "FAIL: clean CI case unexpectedly blocked or triggered checkpoint (exit=${exit3})"

@@ -144,8 +144,8 @@ _gh_wrapper_resolve_target() {
     local prev="" bool_flags=" --undo --squash --merge --rebase --auto --admin --disable-auto --delete-branch --web --comments -w -d -s "
     for arg in "$@"; do
       [[ "${arg}" == "--" ]] && break
-      if [[ "${arg,,}" =~ ${url_re} ]] && [[ "${subsub}" == "ready" || "${prev}" != -* || "${prev}" == *=* ||
-        "${prev}" == -R?* || "${bool_flags}" == *" ${prev} "* ]]; then
+      if [[ "${arg,,}" =~ ${url_re} ]] && [[ "${subsub}" == "ready" || "${prev}" != -* || "${prev}" == *=*
+        || "${prev}" == -R?* || "${bool_flags}" == *" ${prev} "* ]]; then
         arg="${arg#*[Gg][Ii][Tt][Hh][Uu][Bb].[Cc][Oo][Mm]/}"
         printf '%s\n' "${arg}"
         return 0
@@ -752,7 +752,7 @@ _gh_wrapper_block_bypass() {
   local sub="" subsub=""
   # The subcommand, not $1: a global flag can come first, as in `gh -R o/r api ...`.
   _gh_wrapper_find_subcommand "$@"
-  if [[ "${sub}" == "api" ]] && printf '%s\n' "$*" | grep -qE 'pulls/[0-9]+/merge([[:space:]]|$|[^[:alnum:]_])'; then
+  if [[ "${sub}" == "api" ]] && grep -qE 'pulls/[0-9]+/merge([[:space:]]|$|[^[:alnum:]_])' <<<"$*"; then
     echo "[gh] BLOCKED: Direct REST API PR merge bypasses pre-merge review and merge authorization." >&2
     echo "[gh] This endpoint skips pre-merge-review.sh and the merge-lock check." >&2
     echo "[gh] Use 'gh pr merge <number>' instead." >&2
