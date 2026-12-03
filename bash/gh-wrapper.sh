@@ -552,8 +552,12 @@ _gh_wrapper_sync_identity() {
   # Routed repo: act as the GitHub App, ahead of every PAT, and never fall back to one.
 
   # Returning here skips `gh api user` below; an installation token has no user to answer it.
-  local app_item="" route_rc=0
-  app_item="$(_gh_wrapper_app_route "$@")" || route_rc=$?
+  # Agents only (same test as sugh): Andrew's own shell acts as Andrew, so he can approve App PRs.
+  local app_item="" route_rc=1
+  if [[ -n "${CLAUDECODE:-}${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}" ]]; then
+    route_rc=0
+    app_item="$(_gh_wrapper_app_route "$@")" || route_rc=$?
+  fi
   if [[ "${route_rc}" -eq 0 ]]; then
     if ! _gh_wrapper_app_token="$("${BASH}" "${_gh_wrapper_app_minter}" --item "${app_item}" "${owner}")" \
       || [[ -z "${_gh_wrapper_app_token}" ]]; then

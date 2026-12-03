@@ -3,7 +3,7 @@
 
 # Agent (CLAUDECODE or CODEX_*), not arich-mac: no App route, a bad route or a failed mint exits before gh runs.
 
-# Without the signal, nothing changes. A `hostname` stub on PATH picks the host.
+# Without the signal, every call acts as Andrew, routed or not. A `hostname` stub on PATH picks the host.
 
 # KNOWN-BAD on origin/main: 16 agent cases fail (PAT used, or no rule line).
 set -uo pipefail
@@ -156,7 +156,7 @@ for mode in standalone function; do
   _run "${mode}" "${NEUTRAL}" -- pr list -R twistedmelonman/example
   _expect twm-stub "${mode}: no agent: twistedmelonman keeps GH_TOKEN_TWM"
   _run "${mode}" "${CW}" -- pr list
-  _expect ghs_app.tok-1 "${mode}: no agent: routed repo uses the app token"
+  _expect swm-stub "${mode}: no agent: routed repo acts as Andrew, not the App"
   [[ -s "${HOST_LOG}" ]] && _fail "${mode}: no agent: hostname ran on a routed call"
 
   # Agent on a personal Mac: only App-routed calls run.
@@ -188,11 +188,7 @@ for mode in standalone function; do
   _run "${mode}" "${CW}" CLAUDECODE=1 -- pr list
   _expect_refused "${mode}: agent: mint failure is refused with the rule"
   _run "${mode}" "${CW}" -- pr list
-  if [[ "${rc}" -ne 0 && "${calls}" == 0 && "${err}" == *"Failing closed"* && "${err}" != *"${RULE}"* ]]; then
-    _pass "${mode}: no agent: mint failure fails closed as before (no rule line)"
-  else
-    _fail "${mode}: no agent: mint failure: rc=${rc} calls=${calls} err=${err}"
-  fi
+  _expect swm-stub "${mode}: no agent: a failed mint cannot matter; the App is never tried"
 done
 
 exit "${fail}"

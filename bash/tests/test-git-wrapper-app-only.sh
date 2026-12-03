@@ -3,7 +3,7 @@
 
 # Agent (CLAUDECODE or CODEX_*), not arich-mac: an unrouted push to a github.com remote is refused.
 
-# Other remotes, fetch, and Andrew's shell (no signal) are unchanged. A `hostname` stub on PATH picks the host.
+# Other remotes, fetch, and Andrew's shell (no signal, routed or not) push as Andrew. A `hostname` stub on PATH picks the host.
 
 # KNOWN-BAD on origin/main: 12 fail (6 refusals x 2 bashes; push runs).
 set -uo pipefail
@@ -154,11 +154,7 @@ for sh in "${BASHES[@]}"; do
   _expect_plain "${ver}: no agent: unrouted GitHub push runs unchanged" "push origin feat"
   [[ -s "${HOST_LOG}" ]] && _fail "${ver}: no agent: hostname ran"
   _run "${sh}" "${WORKDIR}/routed" -- push origin feat
-  if [[ "${rc}" -eq 0 && "${log}" == *"credential.helper="* ]]; then
-    _pass "${ver}: no agent: routed push still goes as the App"
-  else
-    _fail "${ver}: no agent: routed: rc=${rc} log=${log} err=${err}"
-  fi
+  _expect_plain "${ver}: no agent: routed push goes as Andrew over SSH, not the App" "push origin feat"
 
   # Agent on a personal Mac.
   _run "${sh}" "${WORKDIR}/plain" CLAUDECODE=1 -- push origin feat
