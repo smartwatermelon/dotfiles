@@ -6,8 +6,9 @@
 # KNOWN-BAD on origin/main: every routed case fails (plain SSH push, no App credential).
 set -uo pipefail
 unset CDPATH
-# Andrew's-shell behavior: an agent signal leaking in from the runner would make unrouted calls refuse (app-only rule).
+# Only agents are App-routed. Run as a Claude agent on arich-mac, which the app-only rule exempts, so unrouted calls still run.
 unset CLAUDECODE CODEX_THREAD_ID CODEX_SESSION_ID
+export CLAUDECODE=1
 
 TESTS_DIR="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WRAPPER="${TESTS_DIR}/../git-wrapper.sh"
@@ -74,6 +75,9 @@ printf '#!/usr/bin/env bash\nexit 6\n' >"${STUB_DIR}/curl"
 # The minter falls back to the macOS Keychain when op fails; keep it off the real one.
 printf '#!/usr/bin/env bash\nexit 44\n' >"${STUB_DIR}/security"
 chmod +x "${STUB_DIR}/git" "${STUB_DIR}/op" "${STUB_DIR}/curl" "${STUB_DIR}/security"
+# arich-mac: exempt from the app-only rule, so unrouted cases keep their PATs.
+printf '#!/usr/bin/env bash\necho ARiCH-MAC\n' >"${STUB_DIR}/hostname"
+chmod +x "${STUB_DIR}/hostname"
 # ssh stub (ssh -G only): a github-* alias has HostName github.com; any other host is itself. Never the real ~/.ssh/config.
 cat >"${STUB_DIR}/ssh" <<'STUB_EOF'
 #!/usr/bin/env bash
@@ -125,9 +129,9 @@ _run() {
 APP_URL="https://github.com/smartwatermelon/claude-wrapper.git"
 _expect_app() {
   local label="$1"
-  if [[ "${rc}" -eq 0 && "${log}" == *"cred=match"* && "${log}" == *"url=${APP_URL} "* &&
-    "${log}" == *"prompt:0 askpass:[]"* && "${log}" == *"argv=-c credential.helper= -c credential.helper=!"* &&
-    "${log}" == *"credential.useHttpPath=true"* && "${log}" != *"${TOK}"* && "${err}" != *"${TOK}"* ]]; then
+  if [[ "${rc}" -eq 0 && "${log}" == *"cred=match"* && "${log}" == *"url=${APP_URL} "*
+    && "${log}" == *"prompt:0 askpass:[]"* && "${log}" == *"argv=-c credential.helper= -c credential.helper=!"*
+    && "${log}" == *"credential.useHttpPath=true"* && "${log}" != *"${TOK}"* && "${err}" != *"${TOK}"* ]]; then
     _pass "${label}"
   else
     _fail "${label}: rc=${rc} log=${log} err=${err}"

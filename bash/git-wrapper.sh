@@ -95,6 +95,8 @@ _git_wrapper_app_push() {
   local minter="${_git_wrapper_app_minter:-}" rewrites="" got="" alias_val=""
   local -a alias_words=()
   _git_wrapper_push_cfg=()
+  # Agents only (same test as _git_wrapper_app_only): Andrew's own shell pushes as Andrew.
+  [[ -n "${CLAUDECODE:-}${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}" ]] || return 0
   while ((i < n)); do
     case "${args[i]}" in
       -C | -c | --git-dir | --work-tree | --namespace | --config-env)
