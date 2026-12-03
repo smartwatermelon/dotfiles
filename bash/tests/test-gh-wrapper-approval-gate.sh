@@ -577,6 +577,178 @@ else
   echo "SKIP: route-first cases — ${REAL_GATE} has no 'route' subcommand"
 fi
 
+# --- GraphQL body: one allowed form, always review (2026-12-03) ---------------
+if [[ "${HAVE_GATE}" == "1" && -x "${SANDBOX}/.claude/scripts/gate-route.sh" ]] \
+  && grep -q '_cmd_route' "${GATE}"; then
+  SHARED_RULES="$(cat "${GATE_RULES_FILE}")"
+  printf '%s\n' 'owner=smartwatermelon exempt' 'owner=nightowlstudiollc review' '* review' >"${GATE_RULES_FILE}"
+  # '$' assembled, so no `$name` sits inside single quotes (SC2016).
+  D='$'
+  Q_UPD="mutation(${D}id:ID!,${D}body:String!){updateDiscussion(input:{discussionId:${D}id,body:${D}body}){discussion{updatedAt}}}"
+  Q_ADD="mutation(${D}id:ID!,${D}b:String!){addComment(input:{subjectId:${D}id,body:${D}b}){clientMutationId}}"
+  Q_NAMED="mutation Edit(${D}id:ID!, ${D}b: String!) { addDiscussionComment(input: {discussionId: ${D}id, body : ${D}b}) { comment { id } } }"
+  Q_LIT="mutation(${D}id:ID!){addComment(input:{subjectId:${D}id,body:\"hi\"}){clientMutationId}}"
+  Q_BLOCK="mutation(${D}id:ID!){addComment(input:{subjectId:${D}id,body:\"\"\"hi\"\"\"}){clientMutationId}}"
+  Q_OBJ="mutation(${D}id:ID!){addComment(input:{subjectId:${D}id,body:{x:1}}){clientMutationId}}"
+  Q_DEFAULT="mutation(${D}id:ID!,${D}b:String = \"x\"){addComment(input:{subjectId:${D}id,body:${D}b}){clientMutationId}}"
+  Q_MULTI="mutation(${D}id:ID!,${D}b:String!){
+  addComment(input:{subjectId:${D}id,body:${D}b}){clientMutationId}
+}"
+  Q_REVIEW="mutation(${D}id:ID!,${D}b:String!){submitPullRequestReview(input:{pullRequestReviewId:${D}id,event:COMMENT,body:${D}b}){clientMutationId}}"
+  Q_READY="mutation(${D}id:ID!,${D}b:String!){addComment(input:{subjectId:${D}id,body:${D}b}){clientMutationId} markPullRequestReadyForReview(input:{pullRequestId:${D}id}){clientMutationId}}"
+  GQL_FILE="${SANDBOX}/add.graphql"
+  printf '%s\n' "${Q_ADD}" >"${GQL_FILE}"
+
+  # Same calls from a review checkout and an exempt one.
+  for gql_dir in "${NOS}" "${SWM}"; do
+    pushd "${gql_dir}" >/dev/null
+    where="${gql_dir##*/} checkout"
+    assert_gate "graphql (${where}): updateDiscussion -F body=@approved passes" 0 \
+      api graphql -f "query=${Q_UPD}" -f id=D_x -F "body=@${BODY}"
+    assert_gate "graphql (${where}): addComment variable b, -F b=@approved passes" 0 \
+      api graphql -f "query=${Q_ADD}" -f id=X -F "b=@${BODY}"
+    assert_gate "graphql (${where}): unapproved file blocked" 1 \
+      api graphql -f "query=${Q_ADD}" -f id=X -F "b=@${UNAPPROVED}"
+    popd >/dev/null
+  done
+
+  pushd "${SWM}" >/dev/null
+  # Flag spellings the field parser already reads.
+  assert_gate "graphql: --field b=@approved passes" 0 \
+    api graphql -f "query=${Q_ADD}" -f id=X --field "b=@${BODY}"
+  assert_gate "graphql: --field=b=@approved passes" 0 \
+    api graphql -f "query=${Q_ADD}" -f id=X "--field=b=@${BODY}"
+  assert_gate "graphql: attached -Fb=@approved passes" 0 \
+    api graphql -f "query=${Q_ADD}" -f id=X "-Fb=@${BODY}"
+  assert_gate "graphql: --raw-field query, named operation, spaces, passes" 0 \
+    api graphql --raw-field "query=${Q_NAMED}" -f id=X -F "b=@${BODY}"
+  # The endpoint spelled as /graphql or a full URL routes as review too.
+  assert_gate "graphql: /graphql endpoint, unapproved, exempt checkout blocked" 1 \
+    api -X POST /graphql -f "query=${Q_ADD}" -f id=X -F "b=@${UNAPPROVED}"
+  assert_gate "graphql: full URL endpoint, unapproved, exempt checkout blocked" 1 \
+    api https://api.github.com/graphql -f "query=${Q_ADD}" -f id=X -F "b=@${UNAPPROVED}"
+  # Never-exempt control: this checkout is review offline (fork unknown), but -R to check would exempt.
+  assert_gate "graphql: -R exempt repo does not exempt it" 1 \
+    -R smartwatermelon/x api graphql -f "query=${Q_ADD}" -f id=X -F "b=@${UNAPPROVED}"
+  # Denies.
+  assert_gate "graphql: -f body=@approved is raw, blocked" 1 \
+    api graphql -f "query=${Q_UPD}" -f id=D_x -f "body=@${BODY}"
+  assert_gate "graphql: body:\"literal\" blocked" 1 \
+    api graphql -f "query=${Q_LIT}" -f id=X -F "b=@${BODY}"
+  assert_gate "graphql: body:\"\"\"block string\"\"\" blocked" 1 \
+    api graphql -f "query=${Q_BLOCK}" -f id=X
+  assert_gate "graphql: body:{object} blocked" 1 \
+    api graphql -f "query=${Q_OBJ}" -f id=X
+  assert_gate "graphql: body:\$b with -f b='text' blocked" 1 \
+    api graphql -f "query=${Q_ADD}" -f id=X -f b=text
+  assert_gate "graphql: \$b with a default value blocked" 1 \
+    api graphql -f "query=${Q_DEFAULT}" -f id=X -F "b=@${BODY}"
+  assert_gate "graphql: \$b not supplied blocked" 1 \
+    api graphql -f "query=${Q_ADD}" -f id=X
+  assert_gate "graphql: \$b given twice blocked" 1 \
+    api graphql -f "query=${Q_ADD}" -f id=X -F "b=@${BODY}" -F "b=@${BODY}"
+  assert_gate "graphql: missing file blocked" 1 \
+    api graphql -f "query=${Q_ADD}" -f id=X -F "b=@${SANDBOX}/nope.md"
+  assert_gate "graphql: stdin -F b=@- blocked" 1 \
+    api graphql -f "query=${Q_ADD}" -f id=X -F b=@-
+  assert_gate "graphql: query spread across lines blocked" 1 \
+    api graphql -f "query=${Q_MULTI}" -f id=X -F "b=@${BODY}"
+  assert_gate "graphql: two query fields blocked" 1 \
+    api graphql -f "query=${Q_ADD}" -f "query=${Q_UPD}" -f id=X -F "b=@${BODY}" -F "body=@${BODY}"
+  assert_gate "graphql: body mutation from -F query=@file blocked" 1 \
+    api graphql -F "query=@${GQL_FILE}" -f id=X -F "b=@${BODY}"
+  assert_gate "graphql: review submission with approved body blocked" 1 \
+    api graphql -f "query=${Q_REVIEW}" -f id=X -F "b=@${BODY}"
+  # An operation named like the review call must not hide that call.
+  Q_REV_NAMED="mutation addPullRequestReview(${D}id:ID!,${D}b:String!){addPullRequestReview(input:{pullRequestId:${D}id,body:${D}b}){clientMutationId}}"
+  Q_REV_NOVARS="mutation submitPullRequestReview{submitPullRequestReview(input:{pullRequestReviewId:\"X\",event:COMMENT,body:${D}b}){clientMutationId}}"
+  assert_gate "graphql: operation named addPullRequestReview, same call, blocked" 1 \
+    api graphql -f "query=${Q_REV_NAMED}" -f id=X -F "b=@${BODY}"
+  assert_gate "graphql: operation named submitPullRequestReview, no vars, blocked" 1 \
+    api graphql -f "query=${Q_REV_NOVARS}" -F "b=@${BODY}"
+  assert_gate "graphql: stray inline body field next to an approved b blocked" 1 \
+    api graphql -f "query=${Q_ADD}" -f id=X -F "b=@${BODY}" -f body=hi
+  # Every body: argument is held to the form, not only the first or last.
+  Q_VAR_LIT="mutation(${D}id:ID!,${D}b:String!){a:addComment(input:{subjectId:${D}id,body:${D}b}){clientMutationId} c:addComment(input:{subjectId:${D}id,body:\"x\"}){clientMutationId}}"
+  Q_LIT_VAR="mutation(${D}id:ID!,${D}b:String!){a:addComment(input:{subjectId:${D}id,body:\"x\"}){clientMutationId} c:addComment(input:{subjectId:${D}id,body:${D}b}){clientMutationId}}"
+  Q_TWO_VARS="mutation(${D}id:ID!,${D}a:String!,${D}b:String!){x:addComment(input:{subjectId:${D}id,body:${D}a}){clientMutationId} y:addComment(input:{subjectId:${D}id,body:${D}b}){clientMutationId}}"
+  assert_gate "graphql: body:\$b then body:\"x\" blocked" 1 \
+    api graphql -f "query=${Q_VAR_LIT}" -f id=X -F "b=@${BODY}"
+  assert_gate "graphql: body:\"x\" then body:\$b blocked" 1 \
+    api graphql -f "query=${Q_LIT_VAR}" -f id=X -F "b=@${BODY}"
+  assert_gate "graphql: two variables, both approved, passes" 0 \
+    api graphql -f "query=${Q_TWO_VARS}" -f id=X -F "a=@${BODY}" -F "b=@${BODY}"
+  assert_gate "graphql: two variables, one supplied, blocked" 1 \
+    api graphql -f "query=${Q_TWO_VARS}" -f id=X -F "a=@${BODY}"
+  assert_gate "graphql: two variables, one file unapproved, blocked" 1 \
+    api graphql -f "query=${Q_TWO_VARS}" -f id=X -F "a=@${BODY}" -F "b=@${UNAPPROVED}"
+  # Real approvals live under approved/<repo>-<branch>/; check gets no --dir.
+  if [[ -n "${KEYED:-}" && -f "${KEYED}" ]]; then
+    assert_gate "graphql: body approved under approved/<repo>-<branch>/ passes" 0 \
+      api graphql -f "query=${Q_ADD}" -f id=X -F "b=@${KEYED}"
+  fi
+  assert_gate "graphql: read-only query{...} still passes" 0 \
+    api graphql -f 'query=query{viewer{login}}'
+  popd >/dev/null
+  # Relative path: run where it resolves to an approved file, so the path rule
+  # is the only thing that can block.
+  pushd "${SANDBOX}" >/dev/null
+  assert_gate "graphql: -F b=@relative blocked" 1 \
+    api graphql -f "query=${Q_ADD}" -f id=X -F b=@body.md
+  popd >/dev/null
+
+  # The other wrapper guard still refuses mark-ready, even when the approval
+  # gate passes the approved body beside it.
+  assert_gate "graphql: approved body beside markPullRequestReadyForReview passes the approval gate" 0 \
+    api graphql -f "query=${Q_READY}" -f id=X -F "b=@${BODY}"
+  if _gh_wrapper_block_bypass api graphql -f "query=${Q_READY}" -f id=X -F "b=@${BODY}" >/dev/null 2>&1; then
+    echo "FAIL: graphql: markPullRequestReadyForReview still refused by the bypass guard"
+    fail=1
+  else
+    echo "PASS: graphql: markPullRequestReadyForReview still refused by the bypass guard"
+  fi
+
+  # The length cap kind comes from the mutation name; the strictest one wins.
+  if declare -F assert_kind >/dev/null; then
+    Q_THREAD="mutation(${D}id:ID!,${D}b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:${D}id,body:${D}b}){comment{id}}}"
+    Q_PR="mutation(${D}id:ID!,${D}b:String!){updatePullRequest(input:{pullRequestId:${D}id,body:${D}b}){pullRequest{id}}}"
+    Q_TWO="mutation(${D}id:ID!,${D}b:String!){updateIssue(input:{id:${D}id,body:${D}b}){issue{id}} addComment(input:{subjectId:${D}id,body:${D}b}){clientMutationId}}"
+    assert_kind "kind: graphql updateDiscussion" issue api graphql -f "query=${Q_UPD}" -f id=D_x -F "body=@${BODY}"
+    assert_kind "kind: graphql addComment" pr-comment api graphql -f "query=${Q_ADD}" -f id=X -F "b=@${BODY}"
+    assert_kind "kind: graphql named operation is not the mutation" pr-comment \
+      api graphql -f "query=${Q_NAMED}" -f id=X -F "b=@${BODY}"
+    assert_kind "kind: graphql review thread reply" line-comment api graphql -f "query=${Q_THREAD}" -f id=X -F "b=@${BODY}"
+    assert_kind "kind: graphql updatePullRequest" pr api graphql -f "query=${Q_PR}" -f id=X -F "b=@${BODY}"
+    assert_kind "kind: graphql two mutations, strictest wins" pr-comment api graphql -f "query=${Q_TWO}" -f id=X -F "b=@${BODY}"
+    # A parenthesis inside a string value is not a call.
+    Q_PAREN="mutation(${D}r:ID!,${D}c:ID!,${D}b:String!){createDiscussion(input:{repositoryId:${D}r,categoryId:${D}c,title:\"Notes (draft) \\\"x(\\\"\",body:${D}b}){discussion{id}}}"
+    assert_kind "kind: graphql parenthesis in a title string" issue \
+      api graphql -f "query=${Q_PAREN}" -f r=R -f c=C -F "b=@${BODY}"
+  else
+    echo "FAIL: graphql kind cases did not run: assert_kind is not defined"
+    fail=1
+  fi
+
+  # The fix-it names the allowed GraphQL form, not a bare -F body=@ it refuses.
+  hint="$(_gh_wrapper_approval_gate api graphql -f "query=${Q_ADD}" -f id=X -F "b=@${UNAPPROVED}" 2>&1 || true)"
+  if [[ "${hint}" == *"body:${D}b"* && "${hint}" == *"-F b=@"* && "${hint}" == *"on one line"* ]]; then
+    echo "PASS: graphql: block message describes the allowed form"
+  else
+    echo "FAIL: graphql: block message describes the allowed form — got: ${hint}"
+    fail=1
+  fi
+  hint="$(_gh_wrapper_approval_gate api graphql -f "query=${Q_ADD}" -f id=X -f b=text 2>&1 || true)"
+  if [[ "${hint}" == *"pass -F b=@<approved absolute path>"* ]]; then
+    echo "PASS: graphql: inline variable block names the -F fix"
+  else
+    echo "FAIL: graphql: inline variable block names the -F fix — got: ${hint}"
+    fail=1
+  fi
+  printf '%s\n' "${SHARED_RULES}" >"${GATE_RULES_FILE}"
+else
+  echo "SKIP: graphql body cases — ${REAL_GATE} has no 'route' subcommand"
+fi
+
 # --- drafts and gh pr ready on review routes ----------------------------------
 
 # A draft body needs clean gate-lint, not approval. gh pr ready is Andrew's, in the UI.

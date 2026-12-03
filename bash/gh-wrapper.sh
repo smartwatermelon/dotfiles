@@ -1423,12 +1423,116 @@ _gh_wrapper_check_labels() {
 # value from the file, so the file's bytes are what gets posted. `-f` and
 # `--raw-field` never expand `@`, so `-f body=@/x` posts the literal string and
 # counts as inline. A GraphQL `query` that is a mutation setting a `body:`
-# argument carries its text inline too. Fields not named body -- state, labels,
-# titles -- are not prose and pass.
+# argument is held to one form (see _gh_wrapper_api_graphql_body). Fields not
+# named body -- state, labels, titles -- are not prose and pass.
 #
 # NOT covered: `--input <json>`, which carries a body inside a JSON document.
 # Blocking it outright would also block ruleset and protection writes that
 # carry no prose. Same limit as hook-block-personify.sh.
+
+# Is `subsub` a GraphQL endpoint? Normalised as in _gh_wrapper_block_graphql_pr_mutation.
+_gh_wrapper_api_is_graphql() {
+  local ep="${subsub,,}"
+  [[ "${ep}" =~ ^https?://[^/]+(/.*)?$ ]] && ep="${BASH_REMATCH[1]}"
+  ep="${ep%%\?*}"
+  while [[ "${ep}" == */ ]]; do ep="${ep%/}"; done
+  ep="${ep#/}"
+  [[ "${ep}" == "graphql" || "${ep}" == */graphql ]]
+}
+
+# Only form: body:$var, -F var=@<file>, one-line query. Sets gql_reason, gql_kind, files. Mirrors hook-block-personify.sh.
+_gh_wrapper_api_graphql_body() {
+  local q="$1" rest name opname="" i count rank best=9 k done_vars=" "
+  local -a vars=()
+  # A `$body:` variable definition is not an argument.
+  local arg_re='(^|[^[:alnum:]_$])body[[:space:]]*:[[:space:]]*(.*)$'
+  local var_re='^[$]([_A-Za-z][_0-9A-Za-z]*)'
+  local call_re='(^|[^[:alnum:]_@$])([_A-Za-z][_0-9A-Za-z]*)[[:space:]]*[(](.*)$'
+  local str_re='"([^"\\]|\\.)*"'
+  local def_re
+  gql_kind="pr-comment"
+  # A newline can hide text from a line-based read.
+  if [[ "${q}" == *$'\n'* || "${q}" == *$'\r'* ]]; then
+    gql_reason="the GraphQL query spans lines; write the whole mutation on one line"
+    return 0
+  fi
+  rest="${q}"
+  while [[ "${rest}" =~ ${arg_re} ]]; do
+    rest="${BASH_REMATCH[2]}"
+    if [[ "${rest}" =~ ${var_re} ]]; then
+      vars+=("${BASH_REMATCH[1]}")
+    else
+      gql_reason="a GraphQL body: argument holds text inline; write body:\$<var> and pass -F <var>=@<approved absolute path>"
+      return 0
+    fi
+  done
+  if [[ "${#vars[@]}" -eq 0 ]]; then
+    gql_reason="the GraphQL mutation sets a body this gate cannot read; write body:\$<var> and pass -F <var>=@<approved absolute path>"
+    return 0
+  fi
+  for name in "${vars[@]}"; do
+    # gh would post the default if the field were missing.
+    def_re='[$]'"${name}"'[[:space:]]*:[^=,)$]*='
+    if [[ "${q}" =~ ${def_re} ]]; then
+      gql_reason="GraphQL variable \$${name} has a default value, which gh would post if the field were missing; remove the default"
+      return 0
+    fi
+    # The same variable used twice is supplied once: count it once.
+    [[ "${done_vars}" == *" ${name} "* ]] && continue
+    done_vars+="${name} "
+    # -f never reads a file. The gate's file loop checks path and approval.
+    count=0
+    for i in "${!f_key[@]}"; do
+      [[ "${f_key[i]}" == "${name}" ]] || continue
+      count=$((count + 1))
+      if [[ ("${f_flag[i]}" == "-F" || "${f_flag[i]}" == "--field") && "${f_val[i]}" == @* ]]; then
+        files+=("${f_val[i]#@}")
+      else
+        gql_reason="GraphQL variable \$${name} is given inline (-f/--raw-field never read a file); pass -F ${name}=@<approved absolute path>"
+        return 0
+      fi
+    done
+    if [[ "${count}" -eq 0 ]]; then
+      gql_reason="GraphQL variable \$${name} is not supplied; pass -F ${name}=@<approved absolute path>"
+      return 0
+    fi
+    if [[ "${count}" -gt 1 ]]; then
+      gql_reason="GraphQL variable \$${name} is given ${count} times; give it once, as -F ${name}=@<approved absolute path>"
+      return 0
+    fi
+  done
+  # Cap: strictest among called fields; an unknown field counts as pr-comment, so it can only tighten.
+  [[ "${q}" =~ (^|[^[:alnum:]_])mutation[[:space:]]+([_A-Za-z][_0-9A-Za-z]*) ]] && opname="${BASH_REMATCH[2]}"
+  # String values are not calls: a title "Notes (draft)" must not read as one.
+  rest="${q}"
+  while [[ "${rest}" =~ ${str_re} ]]; do
+    rest="${rest/"${BASH_REMATCH[0]}"/ }"
+  done
+  # Drop the operation name, not calls that reuse it: mutation addPullRequestReview{addPullRequestReview(...)}.
+  [[ -n "${opname}" && "${rest}" =~ mutation[[:space:]]+${opname} ]] && rest="${rest/"${BASH_REMATCH[0]}"/mutation}"
+  while [[ "${rest}" =~ ${call_re} ]]; do
+    name="${BASH_REMATCH[2]}"
+    rest="${BASH_REMATCH[3]}"
+    [[ "${name}" == "mutation" ]] && continue
+    case "${name}" in
+      # A review submission can approve. Same two names as hook-block-pr-approve.sh.
+      submitPullRequestReview | addPullRequestReview)
+        gql_reason="${name} submits a review; this gate passes no GraphQL review body. Andrew submits reviews in the GitHub UI"
+        return 0
+        ;;
+      updateDiscussion | createDiscussion | updateIssue | createIssue) k="issue" rank=3 ;;
+      updatePullRequest | createPullRequest) k="pr" rank=2 ;;
+      addPullRequestReviewThreadReply | addPullRequestReviewComment | addPullRequestReviewThread) k="line-comment" rank=2 ;;
+      *) k="pr-comment" rank=1 ;;
+    esac
+    if [[ "${rank}" -lt "${best}" ]]; then
+      best="${rank}"
+      gql_kind="${k}"
+    fi
+  done
+  gql_vars="${done_vars}"
+  return 0
+}
 
 # gh api flags whose next argument is a value, not the endpoint. Field flags
 # (-f, -F) are left to each caller. Shared by both api walks.
@@ -1440,8 +1544,10 @@ _gh_wrapper_api_value_flag() {
 }
 
 _gh_wrapper_api_body_fields() {
-  local arg flag="" field key val skip_next=0
+  local arg flag="" field key val skip_next=0 i qtext is_gql=0 gql_vars=""
   local gql_body_re='mutation.*[^[:alnum:]_]body[[:space:]]*:'
+  local -a f_flag=() f_key=() f_val=() queries=()
+  _gh_wrapper_api_is_graphql && is_gql=1
   for arg in "$@"; do
     [[ "${arg}" == "--" ]] && break
     if [[ "${skip_next}" == "1" ]]; then
@@ -1470,20 +1576,53 @@ _gh_wrapper_api_body_fields() {
         *) ;;
       esac
     fi
-    if [[ -n "${field}" ]]; then
-      key="${field%%=*}"
-      val="${field#*=}"
-      if [[ "${field}" == *=* && "${key}" == "body" ]]; then
-        if [[ ("${flag}" == "-F" || "${flag}" == "--field") && "${val}" == @* ]]; then
-          files+=("${val#@}")
-        else
-          inline=1
-        fi
-      elif [[ "${key}" == "query" && "${val}" =~ ${gql_body_re} ]]; then
-        inline=1
-      fi
+    if [[ -n "${field}" && "${field}" == *=* ]]; then
+      f_flag+=("${flag}")
+      f_key+=("${field%%=*}")
+      f_val+=("${field#*=}")
     fi
     flag=""
+  done
+
+  # A GraphQL body mutation must be inline: a query read from a file cannot be held to the form.
+  if [[ "${is_gql}" == "1" ]]; then
+    for i in "${!f_key[@]}"; do
+      [[ "${f_key[i]}" == "query" ]] || continue
+      val="${f_val[i]}"
+      if [[ ("${f_flag[i]}" == "-F" || "${f_flag[i]}" == "--field") && "${val}" == @* ]]; then
+        if [[ ! -f "${val#@}" || ! -r "${val#@}" ]]; then
+          gql_reason="the GraphQL query in '${val#@}' cannot be read; give the query inline with -f query='...'"
+        else
+          qtext="$(<"${val#@}")"
+          [[ "${qtext}" =~ ${gql_body_re} ]] \
+            && gql_reason="a GraphQL mutation with a body argument must be given inline on one line (-f query='...'), not from a file"
+        fi
+      elif [[ "${val}" =~ ${gql_body_re} ]]; then
+        queries+=("${val}")
+      fi
+    done
+    if [[ -z "${gql_reason}" && "${#queries[@]}" -gt 1 ]]; then
+      gql_reason="more than one GraphQL query field; give one -f query='...'"
+    elif [[ -z "${gql_reason}" && "${#queries[@]}" -eq 1 ]]; then
+      gql=1
+      _gh_wrapper_api_graphql_body "${queries[0]}"
+    fi
+  fi
+
+  for i in "${!f_key[@]}"; do
+    key="${f_key[i]}"
+    val="${f_val[i]}"
+    if [[ "${key}" == "body" ]]; then
+      # Already read as a GraphQL body variable above.
+      [[ "${gql}" == "1" && " ${gql_vars} " == *" body "* ]] && continue
+      if [[ ("${f_flag[i]}" == "-F" || "${f_flag[i]}" == "--field") && "${val}" == @* ]]; then
+        files+=("${val#@}")
+      else
+        inline=1
+      fi
+    elif [[ "${is_gql}" == "0" && "${key}" == "query" && "${val}" =~ ${gql_body_re} ]]; then
+      inline=1
+    fi
   done
   return 0
 }
@@ -1631,7 +1770,7 @@ _gh_wrapper_dest_exempt() {
   local gate="$1" route
   [[ -x "${gate}" ]] || return 1
   # GraphQL names its target by node id: no route, never exempt.
-  [[ "${sub}/${subsub}" == "api/graphql" ]] && return 1
+  [[ "${sub}" == "api" ]] && _gh_wrapper_api_is_graphql && return 1
   local -a args=(--dir "${PWD}")
   [[ -n "${dest_repo}" ]] && args+=(--repo "${dest_repo}")
   route="$("${gate}" route "${args[@]}" 2>/dev/null)" || return 1
@@ -1684,7 +1823,8 @@ _gh_wrapper_dest_exempt() {
 #
 # `gh pr review` follows the same body rule as `gh pr edit`. `gh api` is gated
 # when it sends a field named `body` or a GraphQL mutation with a body argument
-# (claude-config#548); see _gh_wrapper_api_body_fields.
+# (claude-config#548); see _gh_wrapper_api_body_fields. A GraphQL body is
+# checked as review with no route (_gh_wrapper_api_graphql_body).
 #
 # Same arg walk as _gh_wrapper_force_draft_for_off_org so detection cannot drift.
 #
@@ -1775,7 +1915,7 @@ _gh_wrapper_approval_gate() {
   done
 
   local -a files=()
-  local ready=0
+  local ready=0 gql=0 gql_reason="" gql_kind=""
   [[ "${sub}/${subsub}" == pr/create ]] || draft=0
   case "${sub}/${subsub}" in
     pr/create | pr/comment | pr/edit | pr/review | issue/create | issue/comment | issue/edit)
@@ -1799,7 +1939,7 @@ _gh_wrapper_approval_gate() {
 
   # No body flag at all: no prose is being written. Titles and labels pass.
   # --fill/-f is ungated on purpose: its body is commit text that already passed the gate (#355).
-  if [[ "${ready}" == "0" && "${inline}" == "0" && "${#files[@]}" == "0" ]]; then
+  if [[ "${ready}" == "0" && "${inline}" == "0" && "${#files[@]}" == "0" && -z "${gql_reason}" ]]; then
     return 0
   fi
 
@@ -1825,6 +1965,7 @@ _gh_wrapper_approval_gate() {
   local lint="${HOME}/.claude/scripts/gate-lint.sh"
   local -a dest=()
   kind="$(_gh_wrapper_cap_kind)"
+  [[ "${gql}" == "1" && -n "${gql_kind}" ]] && kind="${gql_kind}"
   # Route first (#411): exempt passes in any form; an unreadable destination blocks.
   if ! _gh_wrapper_gate_destination; then
     {
@@ -1841,12 +1982,19 @@ _gh_wrapper_approval_gate() {
     } >&2
     return 1
   fi
-  if [[ "${inline}" == "1" ]]; then
+  if [[ -n "${gql_reason}" ]]; then
+    reason="${gql_reason}"
+  elif [[ "${inline}" == "1" ]]; then
     reason="text given inline; only a file can be verified"
   else
     # check routes the text by destination (gate-rules.conf): review or exempt.
     dest=(--kind "${kind}" --dir "${PWD}")
     [[ -n "${dest_repo}" ]] && dest+=(--repo "${dest_repo}")
+    # GraphQL body: always review (Andrew, 2026-12-03). No --dir or --repo, so check uses rule 3.
+    if [[ "${gql}" == "1" ]]; then
+      dest=(--kind "${kind}")
+      also_cwd=0
+    fi
     # Every named file must verify: an approved first body must not carry an
     # unapproved second one through.
     for body_file in "${files[@]}"; do
@@ -1928,6 +2076,10 @@ _gh_wrapper_approval_gate() {
   local rerun="gh ${sub} ${subsub} --title t --body-file ${HOME}/.claude/gate-review/approved/<repo>-<branch>/<label>"
   [[ "${sub}" == "api" ]] \
     && rerun="gh api ${subsub} -F body=@${HOME}/.claude/gate-review/approved/<repo>-<branch>/<label>"
+  # GraphQL: the one form the gate verifies (see _gh_wrapper_api_graphql_body),
+  # shown with addComment; any mutation name takes the same shape.
+  [[ "${sub}" == "api" ]] && _gh_wrapper_api_is_graphql \
+    && rerun="gh api graphql -f query='mutation(\$id:ID!,\$b:String!){addComment(input:{subjectId:\$id,body:\$b}){clientMutationId}}' -f id=<node id> -F b=@${HOME}/.claude/gate-review/approved/<repo>-<branch>/<label>"
 
   {
     echo "[gh] 🛑 BLOCKED: ${sub} ${subsub} body has not been visually approved."
@@ -1944,6 +2096,11 @@ _gh_wrapper_approval_gate() {
     echo "[gh]   5. Re-run against the APPROVED file, absolute path:"
     echo "[gh]        ${rerun}"
     echo "[gh]"
+    if [[ "${sub}" == "api" ]] && _gh_wrapper_api_is_graphql; then
+      echo "[gh]      GraphQL: the query on one line, every body: as body:\$<var>, and"
+      echo "[gh]      each such variable given once, by -F <var>=@<absolute path>."
+      echo "[gh]"
+    fi
     echo "[gh]      Use the approved copy, not the file you staged: if he edited"
     echo "[gh]      the text in the editor, his edits are what he approved and"
     echo "[gh]      the original no longer matches."
@@ -2408,7 +2565,7 @@ else
   # these too, gh() would break in any subshell that inherits the exported
   # gh but didn't source this file, as functions.sh arranges on purpose.
   # Variables set at source time must stay exported for the same reason.
-  export -f gh _gh_wrapper_block_bypass _gh_wrapper_block_off_org_promotion _gh_wrapper_block_graphql_pr_mutation _gh_wrapper_spec_owner _gh_wrapper_find_subcommand _gh_wrapper_owner_in_org _gh_wrapper_approval_gate _gh_wrapper_api_value_flag _gh_wrapper_api_body_fields _gh_wrapper_norm_repo _gh_wrapper_gate_destination _gh_wrapper_dest_exempt _gh_wrapper_cap_kind _gh_wrapper_maybe_review _gh_wrapper_review_script_path _gh_wrapper_sync_identity _gh_wrapper_identity_for_owner _gh_wrapper_owner_token_var _gh_wrapper_find_real_gh _gh_wrapper_resolve_owner _gh_wrapper_resolve_target _gh_wrapper_app_route _gh_wrapper_force_draft_for_off_org _gh_wrapper_add_no_autoplan_label _gh_wrapper_is_beacon_context _gh_wrapper_beacon_dir_is_explicit _gh_wrapper_keyring_login _gh_wrapper_keyring_users _gh_wrapper_resolve_switch_target _gh_wrapper_run_with_scope_hint _gh_wrapper_scope_from_file _gh_wrapper_print_scope_hint _gh_wrapper_redact_argv _gh_wrapper_redact_value _gh_wrapper_scoped_fallback _gh_wrapper_app_only _gh_wrapper_app_only_refuse _gh_wrapper_check_labels _gh_wrapper_label_repo _gh_wrapper_within_one_edit _gh_wrapper_label_near _gh_wrapper_label_interactive _gh_wrapper_real_gh_selected _gh_wrapper_label_choose
+  export -f gh _gh_wrapper_block_bypass _gh_wrapper_block_off_org_promotion _gh_wrapper_block_graphql_pr_mutation _gh_wrapper_spec_owner _gh_wrapper_find_subcommand _gh_wrapper_owner_in_org _gh_wrapper_approval_gate _gh_wrapper_api_value_flag _gh_wrapper_api_body_fields _gh_wrapper_api_is_graphql _gh_wrapper_api_graphql_body _gh_wrapper_norm_repo _gh_wrapper_gate_destination _gh_wrapper_dest_exempt _gh_wrapper_cap_kind _gh_wrapper_maybe_review _gh_wrapper_review_script_path _gh_wrapper_sync_identity _gh_wrapper_identity_for_owner _gh_wrapper_owner_token_var _gh_wrapper_find_real_gh _gh_wrapper_resolve_owner _gh_wrapper_resolve_target _gh_wrapper_app_route _gh_wrapper_force_draft_for_off_org _gh_wrapper_add_no_autoplan_label _gh_wrapper_is_beacon_context _gh_wrapper_beacon_dir_is_explicit _gh_wrapper_keyring_login _gh_wrapper_keyring_users _gh_wrapper_resolve_switch_target _gh_wrapper_run_with_scope_hint _gh_wrapper_scope_from_file _gh_wrapper_print_scope_hint _gh_wrapper_redact_argv _gh_wrapper_redact_value _gh_wrapper_scoped_fallback _gh_wrapper_app_only _gh_wrapper_app_only_refuse _gh_wrapper_check_labels _gh_wrapper_label_repo _gh_wrapper_within_one_edit _gh_wrapper_label_near _gh_wrapper_label_interactive _gh_wrapper_real_gh_selected _gh_wrapper_label_choose
   # The exported path helper reads _gh_wrapper_review_script with no default; CLAUDECODE ignores it.
   export _gh_wrapper_review_script GH_WRAPPER_BEACON_DIR _GH_WRAPPER_BEACON_DIR_DEFAULT _gh_wrapper_app_minter _gh_wrapper_real_self _GH_WRAPPER_NO_AUTOPLAN_REPOS
 fi
