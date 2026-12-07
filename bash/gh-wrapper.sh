@@ -651,7 +651,7 @@ _gh_wrapper_call_is_read() {
 # Print a non-github.com host from GH_HOST, the target repo, or a URL argument. Skips the cwd remote.
 _gh_wrapper_default_off_host() {
   local target remote v host="" first=1
-  local url_re='^[A-Za-z][A-Za-z0-9+.-]*://([^/@]+@)?([^/:?#]+)' scp_re='^[^/@:]+@([^/:]+):'
+  local url_re='^[A-Za-z][A-Za-z0-9+.-]*://([^/@]+@)?([^/:?#]+)' scp_re='^[^[:space:]/@:]+@([^[:space:]/:]+):[^[:space:]]'
   if [[ -n "${GH_HOST:-}" && "${GH_HOST,,}" != github.com ]]; then
     printf '%s\n' "${GH_HOST}"
     return 0
@@ -659,11 +659,8 @@ _gh_wrapper_default_off_host() {
   target="$(_gh_wrapper_resolve_target "$@")" || target=""
   remote="$(command git config --get remote.origin.url 2>/dev/null)" || remote=""
   [[ "${target}" == "${remote}" ]] && target=""
-  # The target first (it may be HOST/OWNER/REPO), then every argument before `--`.
+  # The target first (it may be HOST/OWNER/REPO), then every argument, after `--` too: gh reads those as positional.
   for v in "${target}" "$@"; do
-    if ((first == 0)) && [[ "${v}" == "--" ]]; then
-      break
-    fi
     host=""
     if [[ "${v}" =~ ${url_re} ]]; then
       host="${BASH_REMATCH[2]}"

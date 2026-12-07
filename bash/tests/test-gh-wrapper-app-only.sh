@@ -359,6 +359,10 @@ for mode in standalone function; do
     _run "${mode}" "${NEUTRAL}" "${D[@]}" -- repo clone "${spec}"
     _expect_host_refused "${mode}: repo clone ${spec} is refused"
   done
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- pr view -- https://acme.ghe.com/obra/superpowers/pull/1
+  _expect_host_refused "${mode}: a URL on another host after -- is refused"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- search issues 'cc @user: please look'
+  _expect_default "${mode}: free text with @name: is not a host" "this call"
   _run "${mode}" "${NEUTRAL}" "${D[@]}" -- repo clone https://github.com/obra/superpowers
   _expect_default "${mode}: repo clone of a github.com URL is a read" obra
 
