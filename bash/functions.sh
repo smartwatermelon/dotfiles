@@ -210,8 +210,8 @@ _brew_unq_file() {
   fi
   info="$(_brew_unq_codesign -dv --verbose=2 "${f}" 2>&1)" || info=""
   team="$(sed -n 's/^TeamIdentifier=//p' <<<"${info}")"
-  if [[ -z "${team}" || "${team}" == "not set" || "${info}" == *"Signature=adhoc"* ||
-    "${info}" != *"Authority=Developer ID Application:"* ]]; then
+  if [[ -z "${team}" || "${team}" == "not set" || "${info}" == *"Signature=adhoc"*
+    || "${info}" != *"Authority=Developer ID Application:"* ]]; then
     _brew_unq_warn "${f}: no Developer ID signature; quarantine kept"
     return 0
   fi
@@ -1596,6 +1596,19 @@ else
     return 1
   }
   export -f gh
+fi
+
+# ============================================================================
+# sussh — the ssh twin of sugh
+# ============================================================================
+# Real ssh, no wrapper. Absent if CLAUDECODE, CODEX_THREAD_ID or CODEX_SESSION_ID is set (as sugh).
+if [[ -z "${CLAUDECODE:-}${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}" ]]; then
+  sussh() {
+    "${SUSSH_REAL_SSH:-/usr/bin/ssh}" "$@"
+  }
+  export -f sussh
+else
+  unset -f sussh
 fi
 
 # ============================================================================
