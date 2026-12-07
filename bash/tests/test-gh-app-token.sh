@@ -195,6 +195,30 @@ _run default-route
 if [[ "${rc}" -eq 1 && -z "${out}" ]]; then _pass "default-route: no * line is not routed"; else _fail "default-route none: rc=${rc} out=${out}"; fi
 GH_APP_ROUTES_FILE="${WORKDIR}/missing.conf" _run default-route
 if [[ "${rc}" -eq 1 ]]; then _pass "default-route: missing route file is not routed"; else _fail "default-route missing: rc=${rc}"; fi
+# The * line shares its item with smartwatermelon/*, so a bad or disagreeing * line stops that mint (fail closed).
+SHARED="${WORKDIR}/routes-shared.conf"
+WIDE_LINE="smartwatermelon/*\t${ITEM}\tapp_id=5401431\tinstallation_id=173522549"
+for star in "*\t${ITEM}\tapp_id=999\tinstallation_id=173522549" "*\t${ITEM}\tapp_id=5401431 \tinstallation_id=173522549" \
+  "*\t${ITEM}\tapp_id=5401431\tinstallation_id=173522549\t# default"; do
+  printf '%b\n%b\n' "${WIDE_LINE}" "${star}" >"${SHARED}"
+  _clear_cache
+  GH_APP_ROUTES_FILE="${SHARED}" _run smartwatermelon
+  if [[ "${rc}" -eq 2 && -z "${out}" && "${mints}" == 0 && "${err}" == *"* line"* ]]; then
+    _pass "a bad * line stops the shared mint and names the * line: ${star}"
+  else
+    _fail "shared mint ${star}: rc=${rc} out=${out} err=${err}"
+  fi
+  GH_APP_ROUTES_FILE="${SHARED}" _run route smartwatermelon/dotfiles
+  if [[ "${rc}" -eq 0 && "${out}" == "${ITEM}" ]]; then _pass "route still answers with a bad * line: ${star}"; else _fail "route with bad *: rc=${rc} out=${out}"; fi
+done
+# A good * line first must not take the blame for a later bad smartwatermelon line.
+printf '*\t%s\tapp_id=5401431\nsmartwatermelon/*\t%s\tapp=1\n' "${ITEM}" "${ITEM}" >"${SHARED}"
+GH_APP_ROUTES_FILE="${SHARED}" _run smartwatermelon
+if [[ "${rc}" -ne 0 && "${err}" == *"not app_id=N"* && "${err}" != *"* line"* ]]; then
+  _pass "a bad non-* line is not blamed on the * line"
+else
+  _fail "blame: rc=${rc} err=${err}"
+fi
 BAD_DEF="${WORKDIR}/routes-default-bad.conf"
 for bad in '*\tnot-an-item' '* op://Automation/default app' '*\top://Automation/default app\tapp=1'; do
   # %b turns each \t into a TAB.

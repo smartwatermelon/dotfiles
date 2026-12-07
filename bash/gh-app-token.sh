@@ -222,7 +222,7 @@ _gh_app_default_route() {
 
 # <op-item> <name>: print the field from its route lines. 0 found, 1 none, 2 malformed or conflicting.
 _gh_app_item_field() {
-  local want="$1" name="$2" file line f val=""
+  local want="$1" name="$2" file line f val="" star=""
   file="$(_gh_app_routes_file)"
   [[ -r "${file}" ]] || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
@@ -230,16 +230,20 @@ _gh_app_item_field() {
     [[ -z "${line//[[:space:]]/}" || "${line}" =~ ^[[:space:]]*# || "${line}" != *$'\t'* ]] && continue
     if ! _gh_app_split "${line#*$'\t'}"; then
       if [[ "${_GH_APP_ITEM}" == "${want}" ]]; then
-        _gh_app_err "a route for ${want} in ${file} has a field that is not app_id=N or installation_id=N"
+        # The * line (default identity) can share the item: name it when it is the bad one.
+        f=""
+        [[ "${line%%[[:space:]]*}" == "*" ]] && f=" (the * line)"
+        _gh_app_err "a route for ${want} in ${file} has a field that is not app_id=N or installation_id=N${f}"
         return 2
       fi
       continue
     fi
     [[ "${_GH_APP_ITEM}" == "${want}" ]] || continue
+    [[ "${line%%[[:space:]]*}" == "*" ]] && star=" (a * line also names this item)"
     while IFS= read -r f; do
       [[ -n "${f}" && "${f%%=*}" == "${name}" ]] || continue
       if [[ -n "${val}" && "${val}" != "${f#*=}" ]]; then
-        _gh_app_err "routes for ${want} in ${file} disagree on ${name}"
+        _gh_app_err "routes for ${want} in ${file} disagree on ${name}${star}"
         return 2
       fi
       val="${f#*=}"
