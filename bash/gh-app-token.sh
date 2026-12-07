@@ -40,6 +40,7 @@ that owner; an owner/repo line beats it wherever each sits. Unlisted repos are n
 other trailing field makes the route malformed (exit 2), so a typo fails closed.
 A key of * names the default identity. Only default-route reads it; it routes nothing,
 so an unlisted repo stays unrouted for git pushes. Remove the line to drop the default.
+Its app_id and installation_id are read like any line naming the same item, so they must agree.
 
 Sources: app_id and installation_id come from the route line's fields when present,
 else from `op read <item>/<field>`. The private_key comes from the login Keychain

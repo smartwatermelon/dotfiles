@@ -498,11 +498,185 @@ _gh_wrapper_app_only() {
   [[ "${host,,}" != "arich-mac" ]]
 }
 
-# Refusal for an agent call with no usable App route. $1 says why.
+# Refusal for an agent call with no usable App route. $1 says why; the rest is the gh call, for the advice.
 _gh_wrapper_app_only_refuse() {
-  echo "[gh] ERROR: agents act on GitHub only as a GitHub App; this call has no App route (${1})." >&2
+  local why="$1" sub="" subsub=""
+  shift
+  _gh_wrapper_find_subcommand "$@"
+  echo "[gh] ERROR: agents act on GitHub only as a GitHub App; this call has no App route (${why})." >&2
   echo "[gh] Refusing: no fallback to GH_TOKEN, GH_TOKEN_NOS/SWM/TWM, GITHUB_TOKEN or the gh keyring." >&2
-  echo "[gh] Fix: target a repo routed in gh-app-routes.conf with -R OWNER/REPO, or ask Andrew to run it." >&2
+  if [[ "${sub}" == "api" ]]; then
+    # gh api takes no -R: its repo comes from the endpoint, else GH_REPO, else the clone it runs in.
+    echo "[gh] Fix: name a routed repo in the endpoint (repos/OWNER/REPO/...), run it in a routed clone, or ask Andrew to run it." >&2
+  else
+    echo "[gh] Fix: target a repo routed in gh-app-routes.conf with -R OWNER/REPO, or ask Andrew to run it." >&2
+  fi
+}
+
+# Is this gh call (sub, subsub) a read the default identity may run? One table; anything else is a write.
+_gh_wrapper_read_verb() {
+  case "$1 $2" in
+    "repo view" | "repo list" | "repo ls" | "repo clone") return 0 ;;
+    "pr view" | "pr list" | "pr ls" | "pr status" | "pr diff" | "pr checks") return 0 ;;
+    "issue view" | "issue list" | "issue ls" | "issue status") return 0 ;;
+    "release view" | "release list" | "release ls" | "release download") return 0 ;;
+    "run view" | "run list" | "run ls" | "run watch") return 0 ;;
+    "workflow view" | "workflow list" | "workflow ls") return 0 ;;
+    "search "?*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Is GraphQL text $1 a query (no mutation or subscription anywhere, first operation `query` or `{`)?
+_gh_wrapper_gql_is_query() {
+  local q="$1" lead
+  # Any mutation or subscription word refuses, wherever it sits: a second operation, a string, a comment.
+  [[ "${q,,}" =~ (^|[^[:alnum:]_])(mutation|subscription)([^[:alnum:]_]|$) ]] && return 1
+  # Skip leading whitespace, commas (GraphQL ignores them) and # comments to reach the first operation.
+  while :; do
+    lead="${q%%[![:space:],]*}"
+    q="${q#"${lead}"}"
+    [[ "${q}" == "#"* ]] || break
+    if [[ "${q}" == *$'\n'* ]]; then q="${q#*$'\n'}"; else q=""; fi
+  done
+  [[ "${q}" == "{"* || "${q}" =~ ^query([^[:alnum:]_]|$) ]]
+}
+
+# Is `gh api ARGS` a read? Unknown flags are writes; -f/-F/--input with no method mean POST.
+_gh_wrapper_api_is_read() {
+  local arg next="" pos=0 ep="" params=0 input=0 m="" methods="" rest="" nq=0 qtext="" qfile=0 field="" flag=""
+  for arg in "$@"; do
+    m=""
+    field=""
+    if [[ "${next}" == method ]]; then
+      m="${arg}"
+    elif [[ "${next}" == field ]]; then
+      field="${arg}"
+    elif [[ -z "${next}" ]]; then
+      case "${arg}" in
+        -X | --method) next="method" ;;
+        -X?*) m="${arg#-X}" ;;
+        --method=*) m="${arg#--method=}" ;;
+        -f | -F | --field | --raw-field)
+          flag="${arg}"
+          next="field"
+          ;;
+        --field=* | --raw-field=*)
+          flag="${arg%%=*}"
+          field="${arg#*=}"
+          ;;
+        -f?* | -F?*)
+          flag="${arg:0:2}"
+          field="${arg:2}"
+          ;;
+        --input) input=1 next="skip" ;;
+        --input=*) input=1 ;;
+        -H | --header | -q | --jq | -t | --template | --cache | -p | --preview | --hostname) next="skip" ;;
+        -H?* | -q?* | -t?* | -p?* | --header=* | --jq=* | --template=* | --cache=* | --preview=* | --hostname=*) ;;
+        -i | --include | --include=* | --paginate | --paginate=* | --silent | --silent=* | --slurp | --slurp=*) ;;
+        --verbose | --verbose=* | --allow-escape-sequences | --allow-escape-sequences=*) ;;
+        -*) return 1 ;;
+        *)
+          pos=$((pos + 1))
+          ep="${arg,,}"
+          ;;
+      esac
+      [[ -n "${next}" ]] && continue
+    fi
+    next=""
+    [[ -n "${m}" ]] && methods+=" ${m^^}"
+    if [[ -n "${field}" ]]; then
+      params=1
+      if [[ "${field%%=*}" == query ]]; then
+        nq=$((nq + 1))
+        qtext="${field#*=}"
+        [[ ("${flag}" == -F || "${flag}" == --field) && "${qtext}" == @* ]] && qfile=1
+      fi
+    fi
+  done
+  [[ -z "${next}" && "${pos}" == 1 && "${input}" == 0 ]] || return 1
+  [[ "${ep}" =~ ^https?://[^/]+(/.*)?$ ]] && ep="${BASH_REMATCH[1]}"
+  ep="${ep%%\?*}"
+  while [[ "${ep}" == */ ]]; do ep="${ep%/}"; done
+  ep="${ep#/}"
+  if [[ "${ep}" == graphql || "${ep}" == */graphql ]]; then
+    # The query text decides, whatever the method: -X GET must not make a mutation a read.
+    rest="${methods// GET/}"
+    [[ -z "${rest// POST/}" && "${nq}" == 1 && "${qfile}" == 0 ]] || return 1
+    _gh_wrapper_gql_is_query "${qtext}"
+    return
+  fi
+  # REST: every explicit method is GET, or there is none and no field (no implicit POST).
+  [[ -z "${methods// GET/}" ]] || return 1
+  [[ "${params}" == 0 || -n "${methods}" ]]
+}
+
+# Is this whole gh call a read? Before the verb only -R/--repo may appear; any other flag there is a write.
+_gh_wrapper_call_is_read() {
+  local arg sub="" subsub="" skip=0 i=0
+  for arg in "$@"; do
+    i=$((i + 1))
+    if [[ "${skip}" == 1 ]]; then
+      skip=0
+      continue
+    fi
+    case "${arg}" in
+      -R | --repo) skip=1 ;;
+      -R?* | --repo=*) ;;
+      -*) return 1 ;;
+      *)
+        if [[ -z "${sub}" ]]; then
+          sub="${arg}"
+          [[ "${sub}" == api ]] && break
+        else
+          subsub="${arg}"
+          break
+        fi
+        ;;
+    esac
+  done
+  if [[ "${sub}" == api ]]; then
+    _gh_wrapper_api_is_read "${@:i+1}"
+    return
+  fi
+  [[ -n "${subsub}" ]] && _gh_wrapper_read_verb "${sub}" "${subsub}"
+}
+
+# Unrouted agent call: the default App (* line) if it reads. $1 owner, $2 why, then the gh call.
+_gh_wrapper_app_default() {
+  local owner="$1" why="$2" item rc=0 who
+  shift 2
+  who="${owner:-this call}"
+  if [[ -f "${_gh_wrapper_app_minter}" ]]; then
+    item="$("${BASH}" "${_gh_wrapper_app_minter}" default-route)" || rc=$?
+  else
+    rc=1
+  fi
+  if [[ "${rc}" -eq 1 ]]; then
+    _gh_wrapper_app_only_refuse "${why}" "$@"
+    return 1
+  elif [[ "${rc}" -ne 0 || "${item}" != op://* ]]; then
+    echo "[gh] ERROR: the * line (default App identity) in gh-app-routes.conf is malformed; failing closed." >&2
+    _gh_wrapper_app_only_refuse "the default route is malformed" "$@"
+    return 1
+  fi
+  # Reads only, decided here before any network call.
+  if ! _gh_wrapper_call_is_read "$@"; then
+    echo "[gh] ERROR: agents act on GitHub only as a GitHub App; a call with no App route may only read." >&2
+    echo "[gh] Refusing: ${who} has no App route, and the default identity is read-only." >&2
+    echo "[gh] Ask Andrew to run it." >&2
+    return 1
+  fi
+  if ! _gh_wrapper_app_token="$("${BASH}" "${_gh_wrapper_app_minter}" --item "${item}" "${owner:-default}")" \
+    || [[ -z "${_gh_wrapper_app_token}" ]]; then
+    _gh_wrapper_app_token=""
+    echo "[gh] ERROR: no token could be minted for the default App identity (the * line in gh-app-routes.conf)." >&2
+    _gh_wrapper_app_only_refuse "default App token mint failed" "$@"
+    return 1
+  fi
+  echo "[gh] No App route for ${who}; using the default App identity, reads only." >&2
+  _gh_wrapper_token_var="_gh_wrapper_app_token"
+  return 0
 }
 
 # gh has one active account per host (not per repo), unlike git+SSH which
@@ -540,8 +714,9 @@ _gh_wrapper_sync_identity() {
   owner="$(_gh_wrapper_resolve_owner "$@")"
   if [[ -z "${owner}" ]]; then
     if _gh_wrapper_app_only; then
-      _gh_wrapper_app_only_refuse "no owner resolved"
-      return 1
+      # No owner and no routed clone (gh search, gh api rate_limit): the default App, reads only.
+      _gh_wrapper_app_default "" "no owner resolved" "$@"
+      return
     fi
     local fb_rc=0
     _gh_wrapper_scoped_fallback "no owner resolved" || fb_rc=$?
@@ -564,18 +739,19 @@ _gh_wrapper_sync_identity() {
       _gh_wrapper_app_token=""
       echo "[gh] ERROR: this repo is routed to a GitHub App (gh-app-routes.conf), but no App token could be minted." >&2
       echo "[gh] Failing closed: a routed repo never falls back to a personal token. Check: gh-app-token.sh check <repo>" >&2
-      _gh_wrapper_app_only && _gh_wrapper_app_only_refuse "App token mint failed"
+      _gh_wrapper_app_only && _gh_wrapper_app_only_refuse "App token mint failed" "$@"
       return 1
     fi
     _gh_wrapper_token_var="_gh_wrapper_app_token"
     return 0
   elif [[ "${route_rc}" -ne 1 ]]; then
     echo "[gh] ERROR: cannot tell whether this repo is routed to a GitHub App; failing closed." >&2
-    _gh_wrapper_app_only && _gh_wrapper_app_only_refuse "route for '${owner}' is malformed"
+    _gh_wrapper_app_only && _gh_wrapper_app_only_refuse "route for '${owner}' is malformed" "$@"
     return 1
   elif _gh_wrapper_app_only; then
-    _gh_wrapper_app_only_refuse "no gh-app-routes.conf line matches this ${owner} target"
-    return 1
+    # No route for this owner: the default App (2026-12-07), reads only; never a personal token.
+    _gh_wrapper_app_default "${owner}" "no gh-app-routes.conf line matches this ${owner} target" "$@"
+    return
   fi
 
   desired="$(_gh_wrapper_identity_for_owner "${owner}")"
@@ -2569,7 +2745,7 @@ else
   # these too, gh() would break in any subshell that inherits the exported
   # gh but didn't source this file, as functions.sh arranges on purpose.
   # Variables set at source time must stay exported for the same reason.
-  export -f gh _gh_wrapper_block_bypass _gh_wrapper_block_off_org_promotion _gh_wrapper_block_graphql_pr_mutation _gh_wrapper_spec_owner _gh_wrapper_find_subcommand _gh_wrapper_owner_in_org _gh_wrapper_approval_gate _gh_wrapper_api_value_flag _gh_wrapper_api_body_fields _gh_wrapper_api_is_graphql _gh_wrapper_api_graphql_body _gh_wrapper_norm_repo _gh_wrapper_gate_destination _gh_wrapper_dest_exempt _gh_wrapper_cap_kind _gh_wrapper_maybe_review _gh_wrapper_review_script_path _gh_wrapper_sync_identity _gh_wrapper_identity_for_owner _gh_wrapper_owner_token_var _gh_wrapper_find_real_gh _gh_wrapper_resolve_owner _gh_wrapper_resolve_target _gh_wrapper_app_route _gh_wrapper_force_draft_for_off_org _gh_wrapper_add_no_autoplan_label _gh_wrapper_is_beacon_context _gh_wrapper_beacon_dir_is_explicit _gh_wrapper_keyring_login _gh_wrapper_keyring_users _gh_wrapper_resolve_switch_target _gh_wrapper_run_with_scope_hint _gh_wrapper_scope_from_file _gh_wrapper_print_scope_hint _gh_wrapper_redact_argv _gh_wrapper_redact_value _gh_wrapper_scoped_fallback _gh_wrapper_app_only _gh_wrapper_app_only_refuse _gh_wrapper_check_labels _gh_wrapper_label_repo _gh_wrapper_within_one_edit _gh_wrapper_label_near _gh_wrapper_label_interactive _gh_wrapper_real_gh_selected _gh_wrapper_label_choose
+  export -f gh _gh_wrapper_block_bypass _gh_wrapper_block_off_org_promotion _gh_wrapper_block_graphql_pr_mutation _gh_wrapper_spec_owner _gh_wrapper_find_subcommand _gh_wrapper_owner_in_org _gh_wrapper_approval_gate _gh_wrapper_api_value_flag _gh_wrapper_api_body_fields _gh_wrapper_api_is_graphql _gh_wrapper_api_graphql_body _gh_wrapper_norm_repo _gh_wrapper_gate_destination _gh_wrapper_dest_exempt _gh_wrapper_cap_kind _gh_wrapper_maybe_review _gh_wrapper_review_script_path _gh_wrapper_sync_identity _gh_wrapper_identity_for_owner _gh_wrapper_owner_token_var _gh_wrapper_find_real_gh _gh_wrapper_resolve_owner _gh_wrapper_resolve_target _gh_wrapper_app_route _gh_wrapper_force_draft_for_off_org _gh_wrapper_add_no_autoplan_label _gh_wrapper_is_beacon_context _gh_wrapper_beacon_dir_is_explicit _gh_wrapper_keyring_login _gh_wrapper_keyring_users _gh_wrapper_resolve_switch_target _gh_wrapper_run_with_scope_hint _gh_wrapper_scope_from_file _gh_wrapper_print_scope_hint _gh_wrapper_redact_argv _gh_wrapper_redact_value _gh_wrapper_scoped_fallback _gh_wrapper_app_only _gh_wrapper_app_only_refuse _gh_wrapper_app_default _gh_wrapper_call_is_read _gh_wrapper_api_is_read _gh_wrapper_gql_is_query _gh_wrapper_read_verb _gh_wrapper_check_labels _gh_wrapper_label_repo _gh_wrapper_within_one_edit _gh_wrapper_label_near _gh_wrapper_label_interactive _gh_wrapper_real_gh_selected _gh_wrapper_label_choose
   # The exported path helper reads _gh_wrapper_review_script with no default; CLAUDECODE ignores it.
   export _gh_wrapper_review_script GH_WRAPPER_BEACON_DIR _GH_WRAPPER_BEACON_DIR_DEFAULT _gh_wrapper_app_minter _gh_wrapper_real_self _GH_WRAPPER_NO_AUTOPLAN_REPOS
 fi
