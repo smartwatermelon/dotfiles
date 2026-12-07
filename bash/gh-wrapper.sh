@@ -581,7 +581,7 @@ _gh_wrapper_api_is_read() {
         -*) return 1 ;;
         *)
           pos=$((pos + 1))
-          ep="${arg,,}"
+          ep="${arg}"
           ;;
       esac
       [[ -n "${next}" ]] && continue
@@ -598,15 +598,14 @@ _gh_wrapper_api_is_read() {
     fi
   done
   [[ -z "${next}" && "${pos}" == 1 && "${input}" == 0 ]] || return 1
+  # gh drops a #fragment, so #/graphql could hide a REST write; .. could climb to another endpoint.
+  [[ "${ep}" != *"#"* && "${ep}" != *..* && "${ep,,}" != *%2e* ]] || return 1
   # A full URL is a read only on api.github.com: elsewhere gh could send the token to another host.
   if [[ "${ep}" == *://* ]]; then
-    [[ "${ep}" =~ ^https://api\.github\.com(/.*)?$ ]] || return 1
-    ep="${BASH_REMATCH[1]}"
+    [[ "${ep,,}" =~ ^https://api\.github\.com(/.*)?$ ]] || return 1
   fi
-  ep="${ep%%\?*}"
-  while [[ "${ep}" == */ ]]; do ep="${ep%/}"; done
-  ep="${ep#/}"
-  if [[ "${ep}" == graphql || "${ep}" == */graphql ]]; then
+  # gh's GraphQL path is the exact endpoint `graphql`. Any other spelling is REST, where fields mean POST.
+  if [[ "${ep}" == graphql ]]; then
     # The query text decides, whatever the method: -X GET must not make a mutation a read.
     rest="${methods// GET/}"
     [[ -z "${rest// POST/}" && "${nq}" == 1 && "${qfile}" == 0 ]] || return 1
@@ -649,6 +648,42 @@ _gh_wrapper_call_is_read() {
   [[ -n "${subsub}" ]] && _gh_wrapper_read_verb "${sub}" "${subsub}"
 }
 
+# Print a non-github.com host from GH_HOST, the target repo, or a URL argument. Skips the cwd remote.
+_gh_wrapper_default_off_host() {
+  local target remote v host="" first=1
+  local url_re='^[A-Za-z][A-Za-z0-9+.-]*://([^/@]+@)?([^/:?#]+)' scp_re='^[^/@:]+@([^/:]+):'
+  if [[ -n "${GH_HOST:-}" && "${GH_HOST,,}" != github.com ]]; then
+    printf '%s\n' "${GH_HOST}"
+    return 0
+  fi
+  target="$(_gh_wrapper_resolve_target "$@")" || target=""
+  remote="$(command git config --get remote.origin.url 2>/dev/null)" || remote=""
+  [[ "${target}" == "${remote}" ]] && target=""
+  # The target first (it may be HOST/OWNER/REPO), then every argument before `--`.
+  for v in "${target}" "$@"; do
+    if ((first == 0)) && [[ "${v}" == "--" ]]; then
+      break
+    fi
+    host=""
+    if [[ "${v}" =~ ${url_re} ]]; then
+      host="${BASH_REMATCH[2]}"
+    elif [[ "${v}" =~ ${scp_re} ]]; then
+      host="${BASH_REMATCH[1]}"
+    elif ((first == 1)) && [[ "${v}" =~ ^([^/]+)/[^/]+/[^/]+$ ]]; then
+      host="${BASH_REMATCH[1]}"
+    fi
+    first=0
+    case "${host,,}" in
+      "" | github.com | www.github.com | api.github.com) ;;
+      *)
+        printf '%s\n' "${host}"
+        return 0
+        ;;
+    esac
+  done
+  return 0
+}
+
 # Unrouted agent call: the default App (* line) if it reads. $1 owner, $2 why, then the gh call.
 _gh_wrapper_app_default() {
   local owner="$1" why="$2" item rc=0 who
@@ -665,6 +700,15 @@ _gh_wrapper_app_default() {
   elif [[ "${rc}" -ne 0 || "${item}" != op://* ]]; then
     echo "[gh] ERROR: the * line (default App identity) in gh-app-routes.conf is malformed; failing closed." >&2
     _gh_wrapper_app_only_refuse "the default route is malformed" "$@"
+    return 1
+  fi
+  # gh also sends GH_TOKEN to *.ghe.com and github.localhost: the default token goes to github.com only.
+  local off_host
+  off_host="$(_gh_wrapper_default_off_host "$@")"
+  if [[ -n "${off_host}" ]]; then
+    echo "[gh] ERROR: agents act on GitHub only as a GitHub App; the default identity serves github.com only." >&2
+    echo "[gh] Refusing: this call names host ${off_host}, and ${who} has no App route." >&2
+    echo "[gh] Ask Andrew to run it." >&2
     return 1
   fi
   # Reads only, decided here before any network call.
@@ -2752,7 +2796,7 @@ else
   # these too, gh() would break in any subshell that inherits the exported
   # gh but didn't source this file, as functions.sh arranges on purpose.
   # Variables set at source time must stay exported for the same reason.
-  export -f gh _gh_wrapper_block_bypass _gh_wrapper_block_off_org_promotion _gh_wrapper_block_graphql_pr_mutation _gh_wrapper_spec_owner _gh_wrapper_find_subcommand _gh_wrapper_owner_in_org _gh_wrapper_approval_gate _gh_wrapper_api_value_flag _gh_wrapper_api_body_fields _gh_wrapper_api_is_graphql _gh_wrapper_api_graphql_body _gh_wrapper_norm_repo _gh_wrapper_gate_destination _gh_wrapper_dest_exempt _gh_wrapper_cap_kind _gh_wrapper_maybe_review _gh_wrapper_review_script_path _gh_wrapper_sync_identity _gh_wrapper_identity_for_owner _gh_wrapper_owner_token_var _gh_wrapper_find_real_gh _gh_wrapper_resolve_owner _gh_wrapper_resolve_target _gh_wrapper_app_route _gh_wrapper_force_draft_for_off_org _gh_wrapper_add_no_autoplan_label _gh_wrapper_is_beacon_context _gh_wrapper_beacon_dir_is_explicit _gh_wrapper_keyring_login _gh_wrapper_keyring_users _gh_wrapper_resolve_switch_target _gh_wrapper_run_with_scope_hint _gh_wrapper_scope_from_file _gh_wrapper_print_scope_hint _gh_wrapper_redact_argv _gh_wrapper_redact_value _gh_wrapper_scoped_fallback _gh_wrapper_app_only _gh_wrapper_app_only_refuse _gh_wrapper_app_default _gh_wrapper_call_is_read _gh_wrapper_api_is_read _gh_wrapper_gql_is_query _gh_wrapper_read_verb _gh_wrapper_check_labels _gh_wrapper_label_repo _gh_wrapper_within_one_edit _gh_wrapper_label_near _gh_wrapper_label_interactive _gh_wrapper_real_gh_selected _gh_wrapper_label_choose
+  export -f gh _gh_wrapper_block_bypass _gh_wrapper_block_off_org_promotion _gh_wrapper_block_graphql_pr_mutation _gh_wrapper_spec_owner _gh_wrapper_find_subcommand _gh_wrapper_owner_in_org _gh_wrapper_approval_gate _gh_wrapper_api_value_flag _gh_wrapper_api_body_fields _gh_wrapper_api_is_graphql _gh_wrapper_api_graphql_body _gh_wrapper_norm_repo _gh_wrapper_gate_destination _gh_wrapper_dest_exempt _gh_wrapper_cap_kind _gh_wrapper_maybe_review _gh_wrapper_review_script_path _gh_wrapper_sync_identity _gh_wrapper_identity_for_owner _gh_wrapper_owner_token_var _gh_wrapper_find_real_gh _gh_wrapper_resolve_owner _gh_wrapper_resolve_target _gh_wrapper_app_route _gh_wrapper_force_draft_for_off_org _gh_wrapper_add_no_autoplan_label _gh_wrapper_is_beacon_context _gh_wrapper_beacon_dir_is_explicit _gh_wrapper_keyring_login _gh_wrapper_keyring_users _gh_wrapper_resolve_switch_target _gh_wrapper_run_with_scope_hint _gh_wrapper_scope_from_file _gh_wrapper_print_scope_hint _gh_wrapper_redact_argv _gh_wrapper_redact_value _gh_wrapper_scoped_fallback _gh_wrapper_app_only _gh_wrapper_app_only_refuse _gh_wrapper_app_default _gh_wrapper_default_off_host _gh_wrapper_call_is_read _gh_wrapper_api_is_read _gh_wrapper_gql_is_query _gh_wrapper_read_verb _gh_wrapper_check_labels _gh_wrapper_label_repo _gh_wrapper_within_one_edit _gh_wrapper_label_near _gh_wrapper_label_interactive _gh_wrapper_real_gh_selected _gh_wrapper_label_choose
   # The exported path helper reads _gh_wrapper_review_script with no default; CLAUDECODE ignores it.
   export _gh_wrapper_review_script GH_WRAPPER_BEACON_DIR _GH_WRAPPER_BEACON_DIR_DEFAULT _gh_wrapper_app_minter _gh_wrapper_real_self _GH_WRAPPER_NO_AUTOPLAN_REPOS
 fi

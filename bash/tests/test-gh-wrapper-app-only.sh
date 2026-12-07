@@ -230,6 +230,16 @@ _expect_write_refused() {
     _fail "${label}: rc=${rc} calls=${calls} token=${logged} err=${err}"
   fi
 }
+# The default identity serves github.com only: another host is refused before gh runs.
+_expect_host_refused() {
+  local label="$1"
+  if [[ "${rc}" -ne 0 && "${calls}" == 0 && "${err}" == *"the default identity serves github.com only"*
+    && "${err}" != *"${NOTICE}"* ]]; then
+    _pass "${label}"
+  else
+    _fail "${label}: rc=${rc} calls=${calls} token=${logged} err=${err}"
+  fi
+}
 
 for mode in standalone function; do
   echo "--- ${mode} mode: default identity"
@@ -277,7 +287,7 @@ for mode in standalone function; do
   _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api -iXPOST repos/obra/superpowers/issues
   _expect_write_refused "${mode}: a flag cluster hiding -X is a write"
   _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api https://example.com/repos/obra/superpowers/pulls
-  _expect_write_refused "${mode}: api to a full URL off api.github.com is refused"
+  _expect_host_refused "${mode}: api to a full URL off api.github.com is refused"
   _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api --hostname ghe.example.com repos/obra/superpowers/pulls
   _expect_write_refused "${mode}: api --hostname is refused"
   _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api https://api.github.com/rate_limit
@@ -301,6 +311,71 @@ for mode in standalone function; do
   _expect_write_refused "${mode}: two GraphQL query fields are refused"
   _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api graphql -f query='{ a }' -f=query='mutation { b }'
   _expect_write_refused "${mode}: a -f=key=value field is refused"
+
+  # gh takes the GraphQL path only for the exact endpoint `graphql`; anything else is REST, where fields mean POST.
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api 'repos/obra/superpowers/issues#/graphql' -f query='{ a }' -f title=x
+  _expect_write_refused "${mode}: a #/graphql fragment on issues is a write"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api 'repos/obra/superpowers/actions/workflows/ci.yml/dispatches#/graphql' \
+    -f query='{ a }' -f ref=main
+  _expect_write_refused "${mode}: a #/graphql fragment on workflow dispatches is a write"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api 'repos/obra/superpowers/forks#/graphql' -f query='{ a }'
+  _expect_write_refused "${mode}: a #/graphql fragment on forks is a write"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api 'repos/twistedmelonman/example/issues#/graphql' -f query='{ a }' -f title=x
+  _expect_write_refused "${mode}: a #/graphql fragment on an unrouted owner is a write"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api -X GET 'repos/obra/superpowers/issues#x'
+  _expect_write_refused "${mode}: any endpoint holding # is refused"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api repos/obra/superpowers/graphql -f query='{ a }' -f title=x
+  _expect_write_refused "${mode}: a repos/o/r/graphql suffix is REST, so a write"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api -X GET repos/obra/superpowers/../../rate_limit
+  _expect_write_refused "${mode}: an endpoint holding .. is refused"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api -X GET 'repos/obra/superpowers/%2E%2E/x'
+  _expect_write_refused "${mode}: an endpoint holding an encoded .. is refused"
+  for ep in GraphQL graphql/ /graphql https://api.github.com/graphql; do
+    _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api "${ep}" -f query='{ a }'
+    _expect_write_refused "${mode}: endpoint ${ep} is not gh's GraphQL path, so a write"
+  done
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api -X=POST repos/obra/superpowers/issues
+  _expect_write_refused "${mode}: -X=POST is a write"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api --method=post repos/obra/superpowers/issues
+  _expect_write_refused "${mode}: --method=post is a write"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api graphql -f query="query(\$n: Int) { viewer { login } }" -F n=5
+  _expect_default "${mode}: a GraphQL query with a variable is a read" "this call"
+
+  # Host: the default identity serves github.com only.
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" GH_HOST=ghe.example.com -- pr list -R obra/superpowers
+  _expect_host_refused "${mode}: GH_HOST off github.com is refused"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" GH_HOST=GitHub.com -- pr list -R obra/superpowers
+  _expect_default "${mode}: GH_HOST=GitHub.com is a read" obra
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- pr list -R ghe.example.com/obra/superpowers
+  _expect_host_refused "${mode}: -R HOST/OWNER/REPO off github.com is refused"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- pr list --repo=https://acme.ghe.com/obra/superpowers
+  _expect_host_refused "${mode}: --repo=https://HOST/... is refused"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- repo view acme.ghe.com/obra/superpowers
+  _expect_host_refused "${mode}: a positional HOST/OWNER/REPO is refused"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- pr view https://acme.ghe.com/obra/superpowers/pull/1
+  _expect_host_refused "${mode}: a PR URL on another host is refused"
+  for spec in https://acme.ghe.com/obra/superpowers git@acme.ghe.com:obra/superpowers.git \
+    ssh://git@acme.ghe.com/obra/superpowers github.localhost/obra/superpowers; do
+    _run "${mode}" "${NEUTRAL}" "${D[@]}" -- repo clone "${spec}"
+    _expect_host_refused "${mode}: repo clone ${spec} is refused"
+  done
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- repo clone https://github.com/obra/superpowers
+  _expect_default "${mode}: repo clone of a github.com URL is a read" obra
+
+  # The other read verbs, through the stub.
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- repo clone obra/superpowers
+  _expect_default "${mode}: repo clone is a read" obra
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- release download v1 -R obra/superpowers
+  _expect_default "${mode}: release download is a read" obra
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- run watch 5 -R obra/superpowers
+  _expect_default "${mode}: run watch is a read" obra
+
+  # Andrew's shell: a * line changes nothing, for a read or a write.
+  _run "${mode}" "${EX}" GH_APP_ROUTES_FILE="${DEF_ROUTES}" -- pr list
+  _expect swm-stub "${mode}: no agent: a * line leaves a read on the PAT"
+  [[ "${err}" == *"${NOTICE}"* ]] && _fail "${mode}: no agent: read printed the default notice"
+  _run "${mode}" "${EX}" GH_APP_ROUTES_FILE="${DEF_ROUTES}" -- run rerun 5
+  _expect swm-stub "${mode}: no agent: a * line leaves a write on the PAT"
 
   # Routed owners are unaffected: their own App, reads and writes, no notice.
   _run "${mode}" "${CW}" "${D[@]}" -- run rerun 5
