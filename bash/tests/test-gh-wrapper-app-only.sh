@@ -276,6 +276,12 @@ for mode in standalone function; do
   _expect_write_refused "${mode}: any non-GET method is a write"
   _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api -iXPOST repos/obra/superpowers/issues
   _expect_write_refused "${mode}: a flag cluster hiding -X is a write"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api https://example.com/repos/obra/superpowers/pulls
+  _expect_write_refused "${mode}: api to a full URL off api.github.com is refused"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api --hostname ghe.example.com repos/obra/superpowers/pulls
+  _expect_write_refused "${mode}: api --hostname is refused"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api https://api.github.com/rate_limit
+  _expect_default "${mode}: api to a full api.github.com URL is a read" "this call"
   _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api --method DELETE notifications
   _expect_write_refused "${mode}: owner-less api DELETE is refused"
   _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api graphql -f query='mutation { addStar(input: {}) { clientMutationId } }'

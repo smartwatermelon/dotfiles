@@ -571,8 +571,9 @@ _gh_wrapper_api_is_read() {
           ;;
         --input) input=1 next="skip" ;;
         --input=*) input=1 ;;
-        -H | --header | -q | --jq | -t | --template | --cache | -p | --preview | --hostname) next="skip" ;;
-        -H?* | -q?* | -t?* | -p?* | --header=* | --jq=* | --template=* | --cache=* | --preview=* | --hostname=*) ;;
+        # No --hostname: the token must not go to another host. It falls to the unknown-flag arm.
+        -H | --header | -q | --jq | -t | --template | --cache | -p | --preview) next="skip" ;;
+        -H?* | -q?* | -t?* | -p?* | --header=* | --jq=* | --template=* | --cache=* | --preview=*) ;;
         -i | --include | --include=* | --paginate | --paginate=* | --silent | --silent=* | --slurp | --slurp=*) ;;
         --verbose | --verbose=* | --allow-escape-sequences | --allow-escape-sequences=*) ;;
         -*) return 1 ;;
@@ -595,7 +596,11 @@ _gh_wrapper_api_is_read() {
     fi
   done
   [[ -z "${next}" && "${pos}" == 1 && "${input}" == 0 ]] || return 1
-  [[ "${ep}" =~ ^https?://[^/]+(/.*)?$ ]] && ep="${BASH_REMATCH[1]}"
+  # A full URL is a read only on api.github.com: elsewhere gh could send the token to another host.
+  if [[ "${ep}" == *://* ]]; then
+    [[ "${ep}" =~ ^https://api\.github\.com(/.*)?$ ]] || return 1
+    ep="${BASH_REMATCH[1]}"
+  fi
   ep="${ep%%\?*}"
   while [[ "${ep}" == */ ]]; do ep="${ep%/}"; done
   ep="${ep#/}"
