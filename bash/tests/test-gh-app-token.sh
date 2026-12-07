@@ -168,6 +168,65 @@ out="$(printf 'protocol=https\nhost=github.com\npath=smartwatermelon/special.git
   | GH_APP_ROUTES_FILE="${WIDE_ROUTES}" bash "${SCRIPT}" git-credential "${ITEM}" get 2>/dev/null)"
 if [[ -z "${out}" ]]; then _pass "credential get refuses a repo whose exact line names another item"; else _fail "credential exact override answered"; fi
 
+echo "--- default identity (* line)"
+DEF_ROUTES="${WORKDIR}/routes-default.conf"
+DEF_ITEM='op://Automation/default app'
+# The * line comes first, so a parser that matched it would answer before the real lines.
+printf '*\t%s\tapp_id=5401431\tinstallation_id=173522549\nsmartwatermelon/claude-wrapper\t%s\n' \
+  "${DEF_ITEM}" "${ITEM}" >"${DEF_ROUTES}"
+GH_APP_ROUTES_FILE="${DEF_ROUTES}" _run default-route
+if [[ "${rc}" -eq 0 && "${out}" == "${DEF_ITEM}" ]]; then _pass "default-route prints the * item"; else _fail "default-route: rc=${rc} out=${out}"; fi
+for spec in someone/repo twistedmelonman/x smartwatermelon/dotfiles "*/x" "*"; do
+  GH_APP_ROUTES_FILE="${DEF_ROUTES}" _run route "${spec}"
+  if [[ "${rc}" -eq 1 && -z "${out}" ]]; then _pass "route never returns the * line: ${spec}"; else _fail "route * leak ${spec}: rc=${rc} out=${out}"; fi
+done
+for spec in someone twistedmelonman "*"; do
+  GH_APP_ROUTES_FILE="${DEF_ROUTES}" _run owner-route "${spec}"
+  if [[ "${rc}" -eq 1 && -z "${out}" ]]; then _pass "owner-route never returns the * line: ${spec}"; else _fail "owner-route * leak ${spec}: rc=${rc} out=${out}"; fi
+done
+GH_APP_ROUTES_FILE="${DEF_ROUTES}" _run "*"
+if [[ "${rc}" -ne 0 && -z "${out}" && "${mints}" == 0 ]]; then _pass "owner form never mints from the * line"; else _fail "owner form *: rc=${rc} out=${out}"; fi
+GH_APP_ROUTES_FILE="${DEF_ROUTES}" _run route smartwatermelon/claude-wrapper
+if [[ "${rc}" -eq 0 && "${out}" == "${ITEM}" ]]; then _pass "a routed repo is unaffected by the * line"; else _fail "routed with *: rc=${rc} out=${out}"; fi
+out="$(printf 'protocol=https\nhost=github.com\npath=someone/repo.git\n\n' \
+  | GH_APP_ROUTES_FILE="${DEF_ROUTES}" bash "${SCRIPT}" git-credential "${DEF_ITEM}" get 2>/dev/null)"
+if [[ -z "${out}" ]]; then _pass "credential get never answers from the * line"; else _fail "credential * answered: ${out}"; fi
+_run default-route
+if [[ "${rc}" -eq 1 && -z "${out}" ]]; then _pass "default-route: no * line is not routed"; else _fail "default-route none: rc=${rc} out=${out}"; fi
+GH_APP_ROUTES_FILE="${WORKDIR}/missing.conf" _run default-route
+if [[ "${rc}" -eq 1 ]]; then _pass "default-route: missing route file is not routed"; else _fail "default-route missing: rc=${rc}"; fi
+# The * line shares its item with smartwatermelon/*, so a bad or disagreeing * line stops that mint (fail closed).
+SHARED="${WORKDIR}/routes-shared.conf"
+WIDE_LINE="smartwatermelon/*\t${ITEM}\tapp_id=5401431\tinstallation_id=173522549"
+for star in "*\t${ITEM}\tapp_id=999\tinstallation_id=173522549" "*\t${ITEM}\tapp_id=5401431 \tinstallation_id=173522549" \
+  "*\t${ITEM}\tapp_id=5401431\tinstallation_id=173522549\t# default"; do
+  printf '%b\n%b\n' "${WIDE_LINE}" "${star}" >"${SHARED}"
+  _clear_cache
+  GH_APP_ROUTES_FILE="${SHARED}" _run smartwatermelon
+  if [[ "${rc}" -eq 2 && -z "${out}" && "${mints}" == 0 && "${err}" == *"* line"* ]]; then
+    _pass "a bad * line stops the shared mint and names the * line: ${star}"
+  else
+    _fail "shared mint ${star}: rc=${rc} out=${out} err=${err}"
+  fi
+  GH_APP_ROUTES_FILE="${SHARED}" _run route smartwatermelon/dotfiles
+  if [[ "${rc}" -eq 0 && "${out}" == "${ITEM}" ]]; then _pass "route still answers with a bad * line: ${star}"; else _fail "route with bad *: rc=${rc} out=${out}"; fi
+done
+# A good * line first must not take the blame for a later bad smartwatermelon line.
+printf '*\t%s\tapp_id=5401431\nsmartwatermelon/*\t%s\tapp=1\n' "${ITEM}" "${ITEM}" >"${SHARED}"
+GH_APP_ROUTES_FILE="${SHARED}" _run smartwatermelon
+if [[ "${rc}" -ne 0 && "${err}" == *"not app_id=N"* && "${err}" != *"* line"* ]]; then
+  _pass "a bad non-* line is not blamed on the * line"
+else
+  _fail "blame: rc=${rc} err=${err}"
+fi
+BAD_DEF="${WORKDIR}/routes-default-bad.conf"
+for bad in '*\tnot-an-item' '* op://Automation/default app' '*\top://Automation/default app\tapp=1'; do
+  # %b turns each \t into a TAB.
+  printf '%b\n' "${bad}" >"${BAD_DEF}"
+  GH_APP_ROUTES_FILE="${BAD_DEF}" _run default-route
+  if [[ "${rc}" -eq 2 && -z "${out}" ]]; then _pass "default-route: malformed * line fails closed: ${bad}"; else _fail "default-route malformed ${bad}: rc=${rc} out=${out}"; fi
+done
+
 echo "--- mint and cache"
 _clear_cache
 _run --item "${ITEM}" smartwatermelon
@@ -289,8 +348,8 @@ printf 'smartwatermelon/unknown\top://Automation/z\tcolor=5\nsmartwatermelon/bar
 _clear_cache
 : >"${SEC_LOG}"
 GH_APP_ROUTES_FILE="${FIELDS_ROUTES}" OP_FAIL=1 _run --item "${ITEM}" smartwatermelon
-if [[ "${rc}" -eq 1 && -z "${out}" && "${err}" == *"${ITEM}"* && "${err}" == *"Keychain"* &&
-  "${err}" == *"service 'test app'"* && "${err}" == *"account '${ME}'"* ]]; then
+if [[ "${rc}" -eq 1 && -z "${out}" && "${err}" == *"${ITEM}"* && "${err}" == *"Keychain"*
+  && "${err}" == *"service 'test app'"* && "${err}" == *"account '${ME}'"* ]]; then
   _pass "Keychain and op both failing exits 1 and names both sources"
 else
   _fail "both sources fail: rc=${rc} out=${out} err=${err}"

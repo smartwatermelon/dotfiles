@@ -34,6 +34,9 @@ unset CLAUDECODE CODEX_THREAD_ID CODEX_SESSION_ID
 ITEM='op://Automation/test app'
 export GH_APP_ROUTES_FILE="${WORKDIR}/routes.conf"
 printf 'smartwatermelon/claude-wrapper\t%s\n' "${ITEM}" >"${GH_APP_ROUTES_FILE}"
+# The same route plus a * line first: a parser that read it as a route would answer every push.
+DEF_ROUTES="${WORKDIR}/routes-default.conf"
+printf '*\top://Automation/default app\nsmartwatermelon/claude-wrapper\t%s\n' "${ITEM}" >"${DEF_ROUTES}"
 CACHE_KEY="$(printf '%s' "${ITEM}" | openssl dgst -sha256 -r)"
 CACHE_FILE="${XDG_CACHE_HOME}/gh-app-tokens/${CACHE_KEY%% *}"
 # Built in two parts so secret scanners skip the fake.
@@ -176,6 +179,18 @@ for sh in "${BASHES[@]}"; do
     _pass "${ver}: agent: routed push goes as the App"
   else
     _fail "${ver}: agent: routed: rc=${rc} log=${log} err=${err}"
+  fi
+
+  # The * line (gh's read-only default identity) never routes a push.
+  _run "${sh}" "${WORKDIR}/plain" CLAUDECODE=1 GH_APP_ROUTES_FILE="${DEF_ROUTES}" -- push origin feat
+  _expect_refused "${ver}: agent: unrouted push is refused with a * line present"
+  _run "${sh}" "${WORKDIR}/https" CLAUDECODE=1 GH_APP_ROUTES_FILE="${DEF_ROUTES}" -- push origin feat
+  _expect_refused "${ver}: agent: unrouted twistedmelonman push is refused with a * line present"
+  _run "${sh}" "${WORKDIR}/routed" CLAUDECODE=1 GH_APP_ROUTES_FILE="${DEF_ROUTES}" -- push origin feat
+  if [[ "${rc}" -eq 0 && "${log}" == *"credential.helper="* && "${err}" == *"as the GitHub App"* ]]; then
+    _pass "${ver}: agent: routed push still goes as its App with a * line present"
+  else
+    _fail "${ver}: agent: routed with *: rc=${rc} log=${log} err=${err}"
   fi
 
   # Not GitHub, or not a push: unaffected.

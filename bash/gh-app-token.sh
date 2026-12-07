@@ -15,6 +15,10 @@ gh-app-token.sh: mint GitHub App installation tokens for repos routed to an App.
       github.com URL). Exit 0 routed, 1 not routed, 2 route file malformed for it.
   gh-app-token.sh owner-route <owner>
       As route, for a call that names only an owner: only an <owner>/* line matches.
+  gh-app-token.sh default-route
+      Print the item of the * line: the default identity the gh wrapper uses for an
+      agent's read call that no route matches. Exit 0 found, 1 no * line, 2 malformed.
+      route, owner-route, git-credential and the <owner> form never use the * line.
   gh-app-token.sh [--item <op-item>] <owner>
       Print an installation token. The item defaults to the first route for <owner>.
       This prints a secret: do not run it at a terminal.
@@ -34,6 +38,9 @@ path. One route per line: owner/repo, a TAB, op://vault/item, then optionally
 TAB-separated app_id=N and installation_id=N. A key of owner/* routes every repo of
 that owner; an owner/repo line beats it wherever each sits. Unlisted repos are not routed. Any
 other trailing field makes the route malformed (exit 2), so a typo fails closed.
+A key of * names the default identity. Only default-route reads it; it routes nothing,
+so an unlisted repo stays unrouted for git pushes. Remove the line to drop the default.
+Its app_id and installation_id are read like any line naming the same item, so they must agree.
 
 Sources: app_id and installation_id come from the route line's fields when present,
 else from `op read <item>/<field>`. The private_key comes from the login Keychain
@@ -154,6 +161,8 @@ _gh_app_route() {
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line%$'\r'}"
     [[ -z "${line//[[:space:]]/}" || "${line}" =~ ^[[:space:]]*# ]] && continue
+    # The * line is the default identity: only default-route reads it, so git pushes stay unrouted.
+    [[ "${line%%[[:space:]]*}" == "*" ]] && continue
     if [[ "${line}" != *$'\t'* ]]; then
       key="$(_gh_app_lower "${line%%[[:space:]]*}")"
       if _gh_app_key_hit "${key}" "${want}" || [[ $? -eq 3 ]]; then
@@ -185,9 +194,35 @@ _gh_app_route() {
   printf '%s\n' "${wide}"
 }
 
+# Print the item of the * line (the default identity for reads). 0 found, 1 no * line, 2 malformed (fail closed).
+_gh_app_default_route() {
+  local file line
+  file="$(_gh_app_routes_file)"
+  [[ -r "${file}" ]] || return 1
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    [[ "${line%%[[:space:]]*}" == "*" ]] || continue
+    if [[ "${line}" != "*"$'\t'* ]]; then
+      _gh_app_err "the * line in ${file} has no TAB before its item; refusing to guess"
+      return 2
+    fi
+    if ! _gh_app_split "${line#*$'\t'}"; then
+      _gh_app_err "the * line in ${file} has a field that is not app_id=N or installation_id=N"
+      return 2
+    fi
+    if [[ "${_GH_APP_ITEM}" != op://* ]]; then
+      _gh_app_err "the * line in ${file} does not name an op:// item"
+      return 2
+    fi
+    printf '%s\n' "${_GH_APP_ITEM}"
+    return 0
+  done <"${file}"
+  return 1
+}
+
 # <op-item> <name>: print the field from its route lines. 0 found, 1 none, 2 malformed or conflicting.
 _gh_app_item_field() {
-  local want="$1" name="$2" file line f val=""
+  local want="$1" name="$2" file line f val="" star=""
   file="$(_gh_app_routes_file)"
   [[ -r "${file}" ]] || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
@@ -195,16 +230,20 @@ _gh_app_item_field() {
     [[ -z "${line//[[:space:]]/}" || "${line}" =~ ^[[:space:]]*# || "${line}" != *$'\t'* ]] && continue
     if ! _gh_app_split "${line#*$'\t'}"; then
       if [[ "${_GH_APP_ITEM}" == "${want}" ]]; then
-        _gh_app_err "a route for ${want} in ${file} has a field that is not app_id=N or installation_id=N"
+        # The * line (default identity) can share the item: name it when it is the bad one.
+        f=""
+        [[ "${line%%[[:space:]]*}" == "*" ]] && f=" (the * line)"
+        _gh_app_err "a route for ${want} in ${file} has a field that is not app_id=N or installation_id=N${f}"
         return 2
       fi
       continue
     fi
     [[ "${_GH_APP_ITEM}" == "${want}" ]] || continue
+    [[ "${line%%[[:space:]]*}" == "*" ]] && star=" (a * line also names this item)"
     while IFS= read -r f; do
       [[ -n "${f}" && "${f%%=*}" == "${name}" ]] || continue
       if [[ -n "${val}" && "${val}" != "${f#*=}" ]]; then
-        _gh_app_err "routes for ${want} in ${file} disagree on ${name}"
+        _gh_app_err "routes for ${want} in ${file} disagree on ${name}${star}"
         return 2
       fi
       val="${f#*=}"
@@ -434,6 +473,10 @@ _gh_app_main() {
       spec="$(_gh_app_lower "${2:-}")"
       [[ "${spec}" =~ ^[a-z0-9._-]+$ ]] || return 1
       _gh_app_route "${spec}/*"
+      return
+      ;;
+    default-route)
+      _gh_app_default_route
       return
       ;;
     repo)
