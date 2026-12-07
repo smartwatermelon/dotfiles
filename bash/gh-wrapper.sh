@@ -565,6 +565,8 @@ _gh_wrapper_api_is_read() {
           flag="${arg%%=*}"
           field="${arg#*=}"
           ;;
+        # pflag reads -f=k=v as -f k=v; refuse that form rather than parse it.
+        -[fF]=*) return 1 ;;
         -f?* | -F?*)
           flag="${arg:0:2}"
           field="${arg:2}"

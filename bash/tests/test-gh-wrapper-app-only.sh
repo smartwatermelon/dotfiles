@@ -299,6 +299,8 @@ for mode in standalone function; do
   _expect_write_refused "${mode}: GraphQL query from a file is refused"
   _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api graphql -f query='{ a }' -f query='mutation { b }'
   _expect_write_refused "${mode}: two GraphQL query fields are refused"
+  _run "${mode}" "${NEUTRAL}" "${D[@]}" -- api graphql -f query='{ a }' -f=query='mutation { b }'
+  _expect_write_refused "${mode}: a -f=key=value field is refused"
 
   # Routed owners are unaffected: their own App, reads and writes, no notice.
   _run "${mode}" "${CW}" "${D[@]}" -- run rerun 5
