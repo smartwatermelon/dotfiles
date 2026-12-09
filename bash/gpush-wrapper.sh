@@ -8,9 +8,10 @@
 # logic to duplicate, since gpush already goes through the git and gh
 # wrappers for anything security-relevant):
 #
-# Usage: gpush [--no-merge] [--yes | -y]
+# Usage: gpush [--no-merge] [--yes | -y] [--admin]
 #   --no-merge  Stop after CI passes (don't authorize or merge)
 #   --yes, -y   Skip the merge question only; CI, merge-lock, review still run
+#   --admin     Pass --admin to gh pr merge (see gh pr merge --help)
 #
 #   1. Sourced from functions.sh: defines gpush() as a bash function.
 #   2. Symlinked as ~/.local/bin/gpush and executed directly: runs gpush
@@ -100,13 +101,15 @@ gpush() {
   # Validate arguments
   local no_merge=false
   local assume_yes=false
+  local admin=false
   local arg
   for arg in "$@"; do
     case "${arg}" in
       --no-merge) no_merge=true ;;
       --yes | -y) assume_yes=true ;;
+      --admin) admin=true ;;
       *)
-        echo "Usage: gpush [--no-merge] [--yes | -y]" >&2
+        echo "Usage: gpush [--no-merge] [--yes | -y] [--admin]" >&2
         return 1
         ;;
     esac
@@ -291,8 +294,14 @@ gpush() {
   fi
 
   # Step 6: Merge (goes through gh wrapper → pre-merge-review.sh)
+  # An array, not a string: a quoted empty string would reach gh as an
+  # extra empty positional argument on every merge without --admin.
+  local -a merge_args=(--squash --delete-branch)
+  if [[ "${admin}" == true ]]; then
+    merge_args+=(--admin)
+  fi
   echo -e "${BLUE}[gpush]${NC} Merging PR #${pr_number}..."
-  if ! gh pr merge "${pr_number}" --squash --delete-branch; then
+  if ! gh pr merge "${pr_number}" "${merge_args[@]}"; then
     echo -e "${RED}[gpush]${NC} Merge failed. Check pre-merge review output above." >&2
     return 1
   fi
