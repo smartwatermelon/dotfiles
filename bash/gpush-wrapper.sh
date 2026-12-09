@@ -293,17 +293,15 @@ gpush() {
     return 1
   fi
 
-  # Step 5.5: Use --admin if specified
-  local admin_flag
-  if [[ "${admin}" == true ]]; then
-    admin_flag="--admin"
-  else
-    admin_flag=""
-  fi
-
   # Step 6: Merge (goes through gh wrapper → pre-merge-review.sh)
+  # An array, not a string: a quoted empty string would reach gh as an
+  # extra empty positional argument on every merge without --admin.
+  local -a merge_args=(--squash --delete-branch)
+  if [[ "${admin}" == true ]]; then
+    merge_args+=(--admin)
+  fi
   echo -e "${BLUE}[gpush]${NC} Merging PR #${pr_number}..."
-  if ! gh pr merge "${pr_number}" --squash --delete-branch "${admin_flag}"; then
+  if ! gh pr merge "${pr_number}" "${merge_args[@]}"; then
     echo -e "${RED}[gpush]${NC} Merge failed. Check pre-merge review output above." >&2
     return 1
   fi

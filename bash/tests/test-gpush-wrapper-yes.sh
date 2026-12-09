@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #shellcheck shell=bash
 # Tests gpush --yes/-y (#418): skips only the merge question. PATH stubs, no real git/gh.
+# Also tests --admin: the exact argv that reaches gh pr merge, with and without it.
 set -uo pipefail
 
 unset CDPATH
@@ -135,6 +136,33 @@ if [[ ${RC} -ne 0 ]] && ! logged "pr create"; then
   pass "--yes --bogus rejected before any work"
 else
   bad "--yes --bogus was not rejected (rc=${RC})"
+fi
+
+# 6. Exact gh pr merge argv. An empty extra argument logs as a trailing
+#    space, which the whole-line match rejects.
+logged_line() { grep -qxF -- "$1" "${LOG}"; }
+LOCK_RC=0
+run_gpush "" --yes
+if [[ ${RC} -eq 0 ]] && logged_line "gh pr merge 7 --squash --delete-branch"; then
+  pass "no --admin: gh pr merge gets exactly the PR number and two flags"
+else
+  bad "no --admin: unexpected gh pr merge argv (rc=${RC})"
+  grep -- "pr merge" "${LOG}" | sed 's/^/    [/; s/$/]/'
+fi
+run_gpush "" --yes --admin
+if [[ ${RC} -eq 0 ]] && logged "merge-lock auth 7 gpush" \
+  && logged_line "gh pr merge 7 --squash --delete-branch --admin"; then
+  pass "--admin: passed to gh pr merge, after the merge-lock step"
+else
+  bad "--admin: unexpected gh pr merge argv (rc=${RC})"
+  grep -- "pr merge" "${LOG}" | sed 's/^/    [/; s/$/]/'
+fi
+LOCK_RC=1
+run_gpush "" --yes --admin
+if [[ ${RC} -ne 0 ]] && ! logged "pr merge"; then
+  pass "--admin with a failed merge-lock step: no merge"
+else
+  bad "--admin bypassed a failed merge-lock step (rc=${RC})"
 fi
 
 exit "${fail}"
