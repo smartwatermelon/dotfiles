@@ -523,4 +523,17 @@ else
   _fail "credential with fields: ${out}"
 fi
 
+echo "--- the tracked routes file"
+REAL_ROUTES="${TESTS_DIR}/../gh-app-routes.conf"
+DOCS_ITEM='op://Automation/twistedmelonman-docs-ro'
+GH_APP_ROUTES_FILE="${REAL_ROUTES}" _run route twistedmelonman/private-docs
+if [[ "${rc}" -eq 0 && "${out}" == "${DOCS_ITEM}" ]]; then _pass "private-docs routes to its read-only App item"; else _fail "private-docs route: rc=${rc} out=${out}"; fi
+GH_APP_ROUTES_FILE="${REAL_ROUTES}" _run route twistedmelonman/dotfiles
+if [[ "${rc}" -eq 1 && -z "${out}" ]]; then _pass "other twistedmelonman repos stay unrouted"; else _fail "twistedmelonman/dotfiles: rc=${rc} out=${out}"; fi
+if grep -qxF "twistedmelonman/private-docs"$'\t'"${DOCS_ITEM}"$'\t'"app_id=6221406"$'\t'"installation_id=192980193" "${REAL_ROUTES}"; then
+  _pass "private-docs line carries its app_id and installation_id"
+else
+  _fail "private-docs line lacks the expected ids"
+fi
+
 exit "${fail}"
