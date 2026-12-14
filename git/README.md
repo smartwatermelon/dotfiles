@@ -24,7 +24,10 @@ git/
 │   ├── lib-symlink-repair.sh      # Repairs ~/.config symlinks clobbered by atomic writes
 │   ├── pre-commit      # Pre-commit hook (delegates to repo or global)
 │   ├── commit-msg      # Commit-msg hook (conventional-commits validation + AI review)
-│   ├── post-checkout   # Post-checkout hook (delegates to the template hook)
+│   ├── post-checkout   # Post-checkout hook (lockfile reinstall, then the template hook)
+│   ├── post-merge      # Post-merge hook (lockfile reinstall)
+│   ├── post-rewrite    # Post-rewrite hook (lockfile reinstall when a rebase ends)
+│   ├── lockfile-reinstall.sh  # Runs npm ci / pnpm install when the top-level lockfile changed
 │   └── pre-push        # Pre-push hook (syncs configs to GitHub repos)
 ├── template/           # init.templateDir contents
 │   ├── .claude-template/  # .claude/ scaffold copied into new repos
@@ -234,6 +237,8 @@ and check whether any reported findings' line ranges overlap your diff.
 **Purpose**: Scaffolds `.claude/` infrastructure into newly created repos, and records a tracking policy for what it created
 **Files**: `hooks/post-checkout` (thin delegate resolved via `core.hooksPath`) -> `template/hooks/post-checkout` (the canonical hook)
 
+Before it hands over to the template hook, the delegate runs the [lockfile reinstall](#post-merge-post-rewrite-and-post-checkout-lockfile-reinstall) for a branch switch. That step never changes the delegate's exit status.
+
 **Behavior**:
 
 1. Exits unless git reports a branch checkout (`$3 == 1`)
@@ -270,6 +275,55 @@ and check whether any reported findings' line ranges overlap your diff.
 **Diagnosing an existing repo**: `git check-ignore -v .claude/` prints the source file and line, which distinguishes a `.gitignore` entry from a `.git/info/exclude` one.
 
 **Tests**: `bash/tests/test-post-checkout-gitignore.sh` drives real `git clone`, `git checkout -b`, and worktree creation through the hook and asserts each guard plus the exit code; `bash/tests/test-post-checkout-hookspath.sh` covers delegate resolution via `core.hooksPath`.
+
+### post-merge, post-rewrite and post-checkout: lockfile reinstall
+
+**Purpose**: Brings `node_modules` up to date when a pull, merge, rebase or branch switch changes the repo's top-level lockfile (smartwatermelon/dotfiles#520).
+**Files**: `hooks/post-merge`, `hooks/post-rewrite` and `hooks/post-checkout` each call the shared helper, `hooks/lockfile-reinstall.sh`, as their first step.
+
+| Lockfile at the top level | Command |
+| --- | --- |
+| `package-lock.json` | `npm ci` |
+| `pnpm-lock.yaml` | `pnpm install --frozen-lockfile` |
+
+Yarn is not covered.
+
+**When it runs**: only when the top-level lockfile changed *and* `node_modules` exists. A lockfile under `packages/` or inside `node_modules/` does not count. Without `node_modules` (a fresh clone, a new worktree) it does nothing, so `git worktree add` stays fast. When nothing changed it prints nothing.
+
+**Output**: one line before the install (`[lockfile-reinstall] package-lock.json changed: running npm ci`), the package manager's own output, then one result line. All of it goes to stderr.
+
+**Skip it for one command**: `SKIP_LOCKFILE_REINSTALL=1 git pull`. The hook prints one line saying the install was skipped.
+
+**When the install fails**: git still succeeds, and the hook prints:
+
+```text
+[lockfile-reinstall] !!! npm ci FAILED (exit 1) in /path/to/repo
+[lockfile-reinstall] !!! npm ci deletes node_modules before it installs, so node_modules is now missing or incomplete.
+[lockfile-reinstall] !!! Re-run it: cd '/path/to/repo' && npm ci
+```
+
+**Which event does the work**:
+
+- **Pull and merge**: `post-merge`, comparing `ORIG_HEAD` with `HEAD`. If `ORIG_HEAD` is missing, or is not an ancestor of `HEAD` (stale), the hook does not compare. It prints one line asking you to reinstall yourself if needed.
+- **Squash merge** (`git merge --squash`): `HEAD` does not move, so the hook compares the staged lockfile with `HEAD`.
+- **Branch switch**: `post-checkout`, only when `$3 == 1` and the two commits differ.
+- **Rebase**, including `git pull` here, since `pull.rebase = true`: the rebase fires `post-checkout` at the start and `post-rewrite` at the end. The install runs once, in `post-rewrite`, comparing the pre-rebase tip (`rebase-merge/orig-head`, or `ORIG_HEAD` for the apply backend) with `HEAD`. A rebase with nothing to replay (a fast-forward) fires no `post-rewrite`, so its `post-checkout` installs. An aborted rebase installs nothing.
+- **Bisect**: never installs. Git offers no hook for the end of a bisect, because `git bisect reset` still runs with bisect state present. Instead, each bisect checkout that changes the lockfile prints one line.
+- **Cherry-pick and revert sequences** fire none of these hooks.
+
+**Both lockfiles present**: a `packageManager` field in `package.json` decides (`npm@…` or `pnpm@…`). Its lockfile is the one that counts, and a change to the other is ignored. Another manager, such as yarn, means no install. With no `packageManager` field the hook follows the lockfile that changed. If both changed, it installs nothing and says so.
+
+**Never fails git**: every path exits with status zero. This matters for `post-checkout`, whose exit status becomes the exit status of `git checkout` and `git switch` commands. Git ignores the exit status of the `post-merge` and `post-rewrite` hooks. GUI clients and launchd jobs can give git a different `PATH` from a login shell. If the package manager is not on that `PATH`, the hook prints one line and skips.
+
+**Concurrency**: a lock stops two git commands from running two installs at once. The lock is `lockfile-reinstall.lock` in the work tree's own git dir, a symlink to the owner's pid. If the lock is held, the second command prints one line and skips; it never waits. A lock is stale when its pid no longer exists or when it is over an hour old.
+
+**Environment**: the install runs at the top of the work tree. It first unsets git's repository variables: `GIT_DIR` and the others that `git rev-parse --local-env-vars` lists. Otherwise a git dependency or a `prepare` script could act on this repo instead of its own.
+
+**Lifecycle scripts**: `npm ci` and `pnpm install` run install scripts. The hook passes no `--ignore-scripts`, so a pull that changes the lockfile now runs the new commit's scripts without anyone typing the install. npm 12 blocks dependency install scripts unless `allowScripts` in `package.json` or `allow-scripts` in npm config permits them. The root project's own `preinstall`, `install`, `postinstall` and `prepare` scripts still run.
+
+**Deploying**: `install.sh --sync` creates the new `~/.config/git/hooks/` links (`post-merge`, `post-rewrite`, `lockfile-reinstall.sh`). Until then only the `post-checkout` part runs; it finds the helper beside its resolved path.
+
+**Tests**: `bash/tests/test-lockfile-reinstall.sh` drives real git commands in temp repos against stub `npm`, `pnpm` and `rm`. It aborts before any hook can fire unless every stub is in place.
 
 ### lint-shell.sh
 
