@@ -210,6 +210,7 @@ export UPDATES_NONINTERACTIVE=1 PLAN_my_repos="fail"
 run_allup ""
 check "status" "1" "${rc}"
 check_contains "failed repo" "- badrepo" "$(tail_of)"
+check_contains "beacon not run" "not run: no terminal to ask" "$(tail_of)"
 export UPDATES_NONINTERACTIVE=0
 
 echo "Case: bad option prints no summary"

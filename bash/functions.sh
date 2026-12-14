@@ -1143,6 +1143,7 @@ _allup_pull_step() {
     # No TTY: stop with the status, as before.
     if _updates_noninteractive; then
       _notif "allup stopped at ${cmd}; fix the failed repos and rerun 'allup'"
+      _allup_note_unrun "${cmd}" "no terminal to ask, allup stopped"
       return "${status}"
     fi
 
@@ -1198,7 +1199,7 @@ _allup_note_unrun() {
 
 # Allup's last output: each walk's own summary, replayed. Missing data is said, not inferred.
 _allup_print_summary() {
-  local cmd line status found n
+  local cmd line status found
   local -a block=()
   ((${#_allup_walks[@]} > 0)) || return 0
   echo ""
@@ -1225,8 +1226,7 @@ _allup_print_summary() {
       tail -n 10 "${_allup_dir}/${cmd}.log" 2>/dev/null | sed 's/^/    /' || true
     fi
     if [[ -n "${status}" && "${status}" != 0 ]]; then
-      n="${status}"
-      echo "    ${cmd} exited ${n}"
+      echo "    ${cmd} exited ${status}"
     fi
   done
 }
