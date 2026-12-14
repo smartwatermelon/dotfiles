@@ -1124,13 +1124,17 @@ updates() {
 # Not exported - interactive command only
 
 # Run my-repos or beacon-repos for allup. A failed repo makes the walker
-# exit 1 (smartwatermelon/scripts#6).
+# exit 1 (smartwatermelon/scripts#6). Saves each walk's stdout for the end summary.
 _allup_pull_step() {
   local cmd="$1" status reply
 
+  _allup_walks+=("${cmd}")
   while true; do
     status=0
-    "${cmd}" || status=$?
+    # Only stdout is teed; a retry truncates the log. Exit status: the walker's.
+    "${cmd}" | tee "${_allup_dir}/${cmd}.log"
+    status="${PIPESTATUS[0]}"
+    _allup_exit["${cmd}"]="${status}"
     if [[ "${status}" -eq 0 ]]; then
       return 0
     fi
@@ -1159,10 +1163,12 @@ _allup_pull_step() {
         s | S)
           _notif "Skipping the remaining repo pulls"
           skip_pulls=true
+          _allup_note_unrun "${cmd}" "skipped by choice"
           return 0
           ;;
         q | Q)
           _notif "allup stopped at ${cmd}; fix the failed repos and rerun 'allup'"
+          _allup_note_unrun "${cmd}" "you chose to quit"
           return "${status}"
           ;;
         *)
@@ -1177,6 +1183,54 @@ _allup_pull_step() {
 # The first scripts tag whose walker exits non-zero on a failed pull
 # (smartwatermelon/scripts#6). _allup_pull_step trusts that exit status.
 _ALLUP_MIN_SCRIPTS=v1.0.0
+
+# Opens a walker's summary: scripts lib/repo-walker.sh line 963. The only text matched.
+_ALLUP_WALK_SUMMARY_MARKER='━━━ Summary ━━━'
+
+# After a skip or quit at $1, name the walk that did not run (only after my-repos).
+_allup_note_unrun() {
+  if [[ "$1" == my-repos ]] && command -v beacon-repos &>/dev/null; then
+    _allup_walks+=(beacon-repos)
+    _allup_exit["beacon-repos"]="not run: ${2}"
+  fi
+}
+# Not exported - internal helper
+
+# Allup's last output: each walk's own summary, replayed. Missing data is said, not inferred.
+_allup_print_summary() {
+  local cmd line status found n
+  local -a block=()
+  ((${#_allup_walks[@]} > 0)) || return 0
+  echo ""
+  echo "allup summary"
+  for cmd in "${_allup_walks[@]}"; do
+    status="${_allup_exit[${cmd}]:-}"
+    echo "  ${cmd}:"
+    if [[ "${status}" == "not run"* ]]; then
+      echo "    ${status}"
+      continue
+    fi
+    block=()
+    found=false
+    while IFS= read -r line; do
+      if [[ "${found}" == true || "${line}" == *"${_ALLUP_WALK_SUMMARY_MARKER}"* ]]; then
+        found=true
+        block+=("${line}")
+      fi
+    done <"${_allup_dir}/${cmd}.log" 2>/dev/null || true
+    if [[ "${found}" == true ]]; then
+      printf '    %s\n' "${block[@]}"
+    else
+      echo "    no summary found for ${cmd}"
+      tail -n 10 "${_allup_dir}/${cmd}.log" 2>/dev/null | sed 's/^/    /' || true
+    fi
+    if [[ -n "${status}" && "${status}" != 0 ]]; then
+      n="${status}"
+      echo "    ${cmd} exited ${n}"
+    fi
+  done
+}
+# Not exported - internal helper
 
 # The scripts clone that my-repos runs from, through its ~/.local/bin link.
 _allup_scripts_dir() {
@@ -1259,6 +1313,20 @@ _dotfiles_dir() {
 # state file left by a bare `updates` run is not ours to resume from, so we
 # fall back to a full run rather than silently dropping the pulls.
 allup() {
+  local _allup_dir status=0
+  local -a _allup_walks=()
+  local -A _allup_exit=()
+  _allup_dir="$(mktemp -d "${TMPDIR:-/tmp}/allup.XXXXXX")" || return 1
+  # Removes only the files this function made, then the empty directory.
+  trap 'rm -f "${_allup_dir}"/my-repos.log "${_allup_dir}"/beacon-repos.log; rmdir "${_allup_dir}" 2>/dev/null; trap - RETURN' RETURN
+  _allup_run "$@" || status=$?
+  _allup_print_summary
+  return "${status}"
+}
+# Not exported - interactive command only
+
+# The body of allup, run through it so the end summary prints on every exit.
+_allup_run() {
   local skip_pulls=false state_entrypoint
 
   if [[ -n "${1:-}" ]]; then
