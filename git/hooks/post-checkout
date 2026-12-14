@@ -7,6 +7,16 @@
 # bypassing hook resolution entirely.
 set -euo pipefail
 
+# Reinstall node_modules when a switch changed the lockfile (#520). First and never fatal: our exit status is git checkout's.
+_self="$(realpath "${BASH_SOURCE[0]}" 2>/dev/null)" || _self="${BASH_SOURCE[0]}"
+for _helper in "$(dirname "${_self}")/lockfile-reinstall.sh" \
+  "$(dirname "${BASH_SOURCE[0]}")/lockfile-reinstall.sh"; do
+  if [[ -f "${_helper}" ]]; then
+    "${BASH}" "${_helper}" post-checkout "$@" || true
+    break
+  fi
+done
+
 # This file is deployed as a symlink to <repo>/git/hooks/post-checkout, so the
 # repo is wherever that link really resolves; the clone may live anywhere.
 # If the resolved path does not look like the dotfiles repo, use the default

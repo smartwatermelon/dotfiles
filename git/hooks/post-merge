@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Fires after git merge and a merging pull. Reinstalls node_modules when the lockfile changed: see lockfile-reinstall.sh (#520).
+set -uo pipefail
+
+# Deployed as a symlink into <repo>/git/hooks/: look beside the resolved file, then the link.
+_self="$(realpath "${BASH_SOURCE[0]}" 2>/dev/null)" || _self="${BASH_SOURCE[0]}"
+for _helper in "$(dirname "${_self}")/lockfile-reinstall.sh" \
+  "$(dirname "${BASH_SOURCE[0]}")/lockfile-reinstall.sh"; do
+  if [[ -f "${_helper}" ]]; then
+    "${BASH}" "${_helper}" post-merge "$@" || true
+    break
+  fi
+done
+exit 0
