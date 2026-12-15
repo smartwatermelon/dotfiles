@@ -278,6 +278,26 @@ for pat in '/*' '*/**' '/vendor/**' '*9*' '*z*'; do
   run_hook "${R}"
   expect "tracked '${pat} length-caps=off' is not refused" 0
 done
+# An attribute macro that sets length-caps=off is resolved, not text-matched (#383).
+R="$(new_repo macro-every)"
+printf '[attr]nocap length-caps=off\n* nocap\n' >"${R}/.gitattributes"
+git -C "${R}" add .gitattributes
+stage "${R}" a.py "# ${C100}"$'\nx = 2\n'
+run_hook "${R}"
+expect "macro '[attr]nocap length-caps=off' applied to '*' is refused" 1 "exempts every file"
+R="$(new_repo macro-nested)"
+printf '[attr]inner length-caps=off\n[attr]outer inner\n** outer\n' >"${R}/.gitattributes"
+git -C "${R}" add .gitattributes
+stage "${R}" a.py "# ${C100}"$'\nx = 2\n'
+run_hook "${R}"
+expect "nested macro applied to '**' is refused" 1 "exempts every file"
+R="$(new_repo macro-scoped)"
+printf '[attr]nocap length-caps=off\nvendor/** nocap\n' >"${R}/.gitattributes"
+git -C "${R}" add .gitattributes
+mkdir "${R}/vendor"
+stage "${R}" vendor/lib.py "# ${C150}"$'\nx = 2\n'
+run_hook "${R}"
+expect "macro applied to one directory is allowed" 0 "skipped vendor/lib.py"
 R="$(new_repo star-in-subdir-ga)"
 mkdir "${R}/sub"
 printf '** length-caps=off\n' >"${R}/sub/.gitattributes"

@@ -75,6 +75,25 @@ _every_file() {
   [[ "${n}" == "3" ]]
 }
 
+# 0 if macros $1 plus line $2 resolve length-caps=off on every probe path,
+# 1 if not, 2 on error. Sees macros that a token match misses.
+_off_everywhere() {
+  local probe out
+  probe="$(mktemp)" || return 2
+  printf '%s\n%s\n' "$1" "$2" >"${probe}"
+  if ! out="$(GIT_ATTR_NOSYSTEM=1 git -c core.attributesFile="${probe}" \
+    check-attr length-caps -- zq9 .AB x/y/k_7)"; then
+    rm -f "${probe}"
+    return 2
+  fi
+  rm -f "${probe}"
+  local l n=0
+  while IFS= read -r l; do
+    [[ "${l}" == *': off' ]] && n=$((n + 1))
+  done <<<"${out}"
+  [[ "${n}" == "3" ]]
+}
+
 main() {
   local git_dir personify checker rc=0 f top
   # From the top, so a root .gitattributes counts and paths stay top-relative.
@@ -120,13 +139,28 @@ main() {
 
   # A tracked .gitattributes line that exempts every path is refused. The index
   # copies are read, not the working tree.
-  local ga line pat rest tok every
+  local ga line pat rest tok every macros=""
   local -a toks
+  # Git reads macros only from the top-level .gitattributes.
+  if git cat-file -e ":.gitattributes" 2>/dev/null; then
+    macros="$(git show ":.gitattributes" | grep '^\[attr\]' || true)"
+  fi
   while IFS= read -r -d '' ga; do
     [[ "${ga##*/}" == ".gitattributes" ]] || continue
     while IFS= read -r line || [[ -n "${line}" ]]; do
       read -r pat rest <<<"${line}"
       read -r -a toks <<<"${rest}"
+      if [[ -n "${pat}" && "${pat}" != '#'* && "${pat}" != '[attr]'* && -n "${rest}" ]]; then
+        every=0
+        _off_everywhere "${macros}" "${line}" || every=$?
+        if [[ "${every}" == "0" ]]; then
+          echo "length-caps: ${ga} resolves length-caps=off on '${pat}' (via a macro or directly), which exempts every file. Name the paths to exempt instead." >&2
+          exit 1
+        elif [[ "${every}" != "1" ]]; then
+          echo "length-caps: cannot tell whether '${pat}' in ${ga} exempts every file; bypass once with: SKIP=length-caps git commit ..." >&2
+          exit 1
+        fi
+      fi
       for tok in "${toks[@]}"; do
         if [[ "${gen_ok}" == "1" && "${pat}" != '#'* && ("${tok}" == "linguist-generated" || "${tok}" == "linguist-generated=true") ]]; then
           every=0
