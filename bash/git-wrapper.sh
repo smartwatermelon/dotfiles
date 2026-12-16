@@ -267,6 +267,81 @@ _git_wrapper_app_push() {
   echo "[git] Pushing as the GitHub App over HTTPS (gh-app-routes.conf: ${item})." >&2
 }
 
+# Every agent git command but a routed push gets the config from gh-app-token.sh git-config (dev-env#277). No argv parsing.
+
+# That maps routed owners' and repos' SSH URLs to HTTPS with an App-only helper; -c config reaches child gits too.
+
+# SSH goes through gh-app-token.sh ssh-guard, which refuses a routed repo that some URL spelling kept on SSH.
+
+# Sets the caller's _git_wrapper_agent_pre (git's global options, then the config) and _git_wrapper_agent_post. 1 blocks.
+_git_wrapper_agent_cfg() {
+  local minter="${_git_wrapper_app_minter:-}" out="" line rc=0 a lc clean=1 skip=0 n=0 guard
+  local -a opts=(-c help.autocorrect=0)
+  _git_wrapper_agent_pre=()
+  _git_wrapper_agent_post=()
+  # Find the end of git's global options: the config goes after the caller's -c, so the caller cannot undo its reset.
+  for a in "$@"; do
+    if ((skip == 1)); then
+      skip=0
+      n=$((n + 1))
+      continue
+    fi
+    case "${a}" in
+      -C | -c | --git-dir | --work-tree | --namespace | --config-env | --attr-source | --super-prefix) skip=1 ;;
+      --*=* | -p | --paginate | -P | --no-pager | --bare | --no-replace-objects | --no-lazy-fetch | --no-optional-locks) ;;
+      --no-advice | --literal-pathspecs | --glob-pathspecs | --noglob-pathspecs | --icase-pathspecs) ;;
+      -*)
+        clean=0
+        break
+        ;;
+      *) break ;;
+    esac
+    n=$((n + 1))
+  done
+  # A push keeps its own path (_git_wrapper_app_push decides it): 2 means run git exactly as called.
+  ((clean == 1 && n < $#)) && [[ "${*:n+1:1}" == "push" ]] && return 2
+  if ((clean == 0 || n >= $#)); then
+    # Unknown global option, or no subcommand: the config goes first, so the caller may set no credential.* at all.
+    for a in "$@"; do
+      lc="$(printf '%s' "${a}" | tr '[:upper:]' '[:lower:]')"
+      if [[ "${lc}" == *credential.* ]]; then
+        echo "[git] ERROR: an agent may not set credential.* on this git command line ('${a}'); refusing." >&2
+        return 1
+      fi
+    done
+    n=0
+  fi
+  _git_wrapper_agent_pre=("${@:1:n}")
+  _git_wrapper_agent_post=("${@:n+1}")
+  if [[ -f "${minter}" ]]; then
+    out="$("${BASH}" "${minter}" git-config)" || rc=$?
+  else
+    # The guard is the minter, so no SSH at all can run: fail closed, and say so.
+    echo "[git] WARNING: App token minter missing (${minter}); this command can use no SSH, to any host." >&2
+    rc=3
+  fi
+  if ((rc != 0)); then
+    # Fail closed: no routes, so no stored personal GitHub credential either; ssh-guard refuses GitHub SSH.
+    echo "[git] WARNING: no usable GitHub App routes; this command gets no GitHub credential and no GitHub SSH." >&2
+    opts+=(-c "credential.https://github.com.helper=")
+  else
+    while IFS= read -r line; do
+      [[ -n "${line}" ]] && opts+=(-c "${line}")
+    done <<<"${out}"
+  fi
+  _git_wrapper_agent_pre+=("${opts[@]}")
+  guard="env -u SHELLOPTS -u BASHOPTS -u BASH_ENV $(printf '%q' "${BASH}") $(printf '%q' "${minter}") ssh-guard"
+  # A nested agent git (a hook, an alias) already runs under the guard: keep the original ssh it recorded.
+  if [[ "${GIT_SSH_COMMAND:-}" == "${guard}" ]]; then
+    _git_wrapper_ssh_orig="${_GIT_WRAPPER_SSH_ORIG:-}"
+    _git_wrapper_ssh_prog="${_GIT_WRAPPER_SSH_PROG:-}"
+  else
+    _git_wrapper_ssh_orig="${GIT_SSH_COMMAND:-}"
+    _git_wrapper_ssh_prog="${GIT_SSH:-}"
+  fi
+  _git_wrapper_ssh_guard="${guard}"
+}
+
 git() {
   # Guard against recursive calls
   if [[ -n "${_GIT_WRAPPER_ACTIVE:-}" ]]; then
@@ -305,9 +380,23 @@ git() {
     return $?
   fi
 
-  # Run the real git command first
-  command git "$@"
-  local git_result=$?
+  # Run the real git command first; an agent's gets the App read config (see _git_wrapper_agent_cfg).
+  local git_result _git_wrapper_cfg_rc=2 _git_wrapper_ssh_orig="" _git_wrapper_ssh_prog="" _git_wrapper_ssh_guard=""
+  local -a _git_wrapper_agent_pre=() _git_wrapper_agent_post=()
+  if [[ -n "${CLAUDECODE:-}${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}" ]]; then
+    _git_wrapper_cfg_rc=0
+    _git_wrapper_agent_cfg "$@" || _git_wrapper_cfg_rc=$?
+    ((_git_wrapper_cfg_rc == 1)) && return 1
+  fi
+  if ((_git_wrapper_cfg_rc == 2)); then
+    command git "$@"
+    git_result=$?
+  else
+    GIT_SSH_COMMAND="${_git_wrapper_ssh_guard}" _GIT_WRAPPER_SSH_ORIG="${_git_wrapper_ssh_orig}" \
+      _GIT_WRAPPER_SSH_PROG="${_git_wrapper_ssh_prog}" command git ${_git_wrapper_agent_pre[@]+"${_git_wrapper_agent_pre[@]}"} \
+      ${_git_wrapper_agent_post[@]+"${_git_wrapper_agent_post[@]}"}
+    git_result=$?
+  fi
 
   # Only proceed if command succeeded and was "git init"
   # Find subcommand, -C flag, and optional directory argument
@@ -461,5 +550,5 @@ git() {
 # HOME-relative path, so any child with a rewritten HOME (the test suite's
 # fixtures, for one) resolves it to nothing and the helper vanishes while the
 # inherited git remains. Same reasoning, and the same fix, as gh-wrapper.sh.
-export -f git _git_wrapper_restore_dir _git_wrapper_slug _git_wrapper_app_push _git_wrapper_app_only _git_wrapper_is_github_url # Exported - overrides system git command globally
+export -f git _git_wrapper_restore_dir _git_wrapper_slug _git_wrapper_app_push _git_wrapper_agent_cfg _git_wrapper_app_only _git_wrapper_is_github_url # Exported - overrides system git command globally
 export _git_wrapper_app_minter

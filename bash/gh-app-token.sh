@@ -29,6 +29,17 @@ gh-app-token.sh: mint GitHub App installation tokens for repos routed to an App.
   gh-app-token.sh git-credential <op-item> get
       git credential helper. Answers only https://github.com/<path> where <path> routes
       to <op-item>, so git must send path= (credential.useHttpPath=true).
+  gh-app-token.sh git-credential-read <op-item> get
+      As git-credential, and says on stderr which repo it read as the App.
+  gh-app-token.sh git-config
+      Print the git config (key=value, one per line) the git wrapper gives an agent's git:
+      each routed owner's and repo's SSH URLs map to https://github.com, and a
+      credential helper scoped to that URL hands out the App token. Exit 2 when the
+      route file is missing, unreadable or malformed.
+  gh-app-token.sh ssh-guard <ssh args>
+      GIT_SSH_COMMAND for an agent's git: refuses SSH to a routed (or unparseable)
+      GitHub repo, then runs $_GIT_WRAPPER_SSH_ORIG, $_GIT_WRAPPER_SSH_PROG,
+      core.sshCommand or ssh.
   gh-app-token.sh check <spec>
       Show the route and how long its token has left, minting one if none is cached.
       Never prints the token.
@@ -459,6 +470,169 @@ _gh_app_token() {
   _gh_app_cached_token "$1" || _gh_app_mint "$1"
 }
 
+# The SSH spellings of a GitHub path prefix $1 (owner/ or owner/repo.git) that git-config maps to HTTPS.
+_gh_app_ssh_spellings() {
+  local p="$1" h
+  for h in git@github.com: github.com: git@ssh.github.com: ssh://git@github.com/ ssh://github.com/ \
+    git+ssh://git@github.com/ ssh+git://git@github.com/ ssh://git@ssh.github.com:443/ ssh://git@ssh.github.com/; do
+    printf '%s%s\n' "${h}" "${p}"
+  done
+}
+
+# git-config: the -c key=value lines an agent's git gets, one per line. Exit 2 when the route file is missing, unreadable or malformed.
+_gh_app_git_config() {
+  local file line key item self helper p kind owners="" repos="" k
+  file="$(_gh_app_routes_file)" || return 2
+  if [[ ! -r "${file}" ]]; then
+    _gh_app_err "route file ${file} is missing or unreadable"
+    return 2
+  fi
+  self="$(_gh_app_self_dir)/gh-app-token.sh" || return 2
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "${line//[[:space:]]/}" || "${line}" =~ ^[[:space:]]*# ]] && continue
+    [[ "${line%%[[:space:]]*}" == "*" ]] && continue
+    key="$(_gh_app_lower "${line%%[[:space:]]*}")"
+    if [[ "${line}" != *$'\t'* ]] || ! _gh_app_split "${line#*$'\t'}" || [[ "${_GH_APP_ITEM}" != op://* ]]; then
+      _gh_app_err "route for ${key} in ${file} is malformed; no App routes for this command"
+      return 2
+    fi
+    if [[ "${key}" =~ ^[a-z0-9._-]+/\*$ ]]; then
+      owners="${owners}${key%/\*}/"$'\t'"${_GH_APP_ITEM}"$'\n'
+    elif [[ "${key}" =~ ^[a-z0-9._-]+/[a-z0-9._-]+$ ]]; then
+      repos="${repos}${key%.git}.git"$'\t'"${_GH_APP_ITEM}"$'\n'
+    else
+      _gh_app_err "route key ${key} in ${file} is not owner/repo or owner/*; no App routes for this command"
+      return 2
+    fi
+  done <"${file}"
+  # Owner lines first: a repo line's later reset then replaces its owner's helper for that repo.
+  while IFS=$'\t' read -r p item; do
+    [[ -z "${p}" ]] && continue
+    k="credential.https://github.com/${p}"
+    # Unset SHELLOPTS and BASH_ENV: an inherited xtrace would print the token on stderr.
+    helper="!env -u SHELLOPTS -u BASHOPTS -u BASH_ENV $(printf '%q' "${BASH}") $(printf '%q' "${self}") git-credential-read $(printf '%q' "${item}")"
+    while IFS= read -r kind; do
+      printf 'url.https://github.com/%s.insteadOf=%s\n' "${p}" "${kind}"
+    done < <(_gh_app_ssh_spellings "${p}")
+    printf '%s\n' "${k}.helper=" "${k}.helper=${helper}" "${k}.useHttpPath=true"
+  done <<<"${owners}${repos}"
+}
+
+# Percent-decode $1 (an ssh path may carry %2D and the like); the result is checked by _gh_app_spec_repo.
+_gh_app_pct_decode() {
+  local s="${1//+/%2B}"
+  printf '%b' "${s//%/\\x}"
+}
+
+# Run the ssh git itself would pick, in git's order: GIT_SSH_COMMAND (as the wrapper recorded it), core.sshCommand, GIT_SSH, ssh.
+_gh_app_ssh_run() {
+  local orig="${_GIT_WRAPPER_SSH_ORIG:-}" prog="${_GIT_WRAPPER_SSH_PROG:-}"
+  if [[ -z "${orig}" ]]; then
+    orig="$(command git config --get core.sshCommand 2>/dev/null)" || orig=""
+  fi
+  if [[ -n "${orig}" ]]; then
+    sh -c "${orig} \"\$@\"" "${orig}" "$@"
+  elif [[ -n "${prog}" ]]; then
+    "${prog}" "$@"
+  else
+    ssh "$@"
+  fi
+}
+
+# A host as ssh compares it: lowercase, no [ ] around an IPv6 literal, no trailing dot.
+_gh_app_norm_host() {
+  local h
+  h="$(_gh_app_lower "$1")"
+  h="${h#[}"
+  h="${h%]}"
+  while [[ "${h}" == *. ]]; do h="${h%.}"; done
+  printf '%s\n' "${h}"
+}
+
+# 0 when a normalised host is GitHub by name or an IP literal (v6, or v4 of 1-4 parts, each decimal, octal or hex).
+_gh_app_maybe_github() {
+  local part='(0x[0-9a-f]*|[0-9]+)'
+  case "$1" in
+    github.com | ssh.github.com | www.github.com) return 0 ;;
+    *:*) return 0 ;;
+    *) ;;
+  esac
+  [[ "$1" =~ ^(${part}\.){0,3}${part}$ ]]
+}
+
+# ssh-guard <ssh args>: GIT_SSH_COMMAND for an agent's git. It refuses SSH to a routed GitHub repo and runs git's ssh otherwise.
+
+# The SSH guard is a second layer that gives a clear refusal; a text check on ssh arguments cannot be complete.
+
+# The boundary that stops an agent reading as Andrew over SSH is the sandbox's deny on the SSH private keys.
+
+# A routed, dotted (. or ..) or unparseable path, or no route file, is judged by the host the real ssh command reports with -G.
+_gh_app_ssh_guard() {
+  local a host cmd path seg file repo rc=0 why="" eff
+  for a in "$@"; do
+    # git's ssh-variant probe: run it as git would.
+    if [[ "${a}" == -G ]]; then
+      _gh_app_ssh_run "$@"
+      return
+    fi
+  done
+  if (($# < 2)); then
+    _gh_app_ssh_run "$@"
+    return
+  fi
+  host="${*: -2:1}"
+  host="$(_gh_app_norm_host "${host##*@}")"
+  cmd="${*: -1}"
+  path="${cmd#* }"
+  path="${path#\'}"
+  path="${path%\'}"
+  path="$(_gh_app_pct_decode "${path#/}")"
+  local -a segs=()
+  IFS=/ read -r -a segs <<<"${path}"
+  for seg in ${segs[@]+"${segs[@]}"}; do
+    [[ "${seg}" == . || "${seg}" == .. ]] && why="its path has a . or .. segment"
+  done
+  file="$(_gh_app_routes_file)" || file=""
+  if [[ -z "${why}" && (-z "${file}" || ! -r "${file}") ]]; then
+    why="route file ${file:-?} is missing or unreadable"
+  fi
+  if [[ -z "${why}" ]]; then
+    repo="$(_gh_app_spec_repo "${path}")"
+    if [[ -z "${repo}" ]]; then
+      why="its path cannot be parsed as owner/repo"
+    else
+      _gh_app_route "${repo}" >/dev/null || rc=$?
+      case "${rc}" in
+        0) why="${repo} is routed to a GitHub App (gh-app-routes.conf)" ;;
+        1) ;;
+        *) why="route file ${file} is malformed, so it cannot tell if ${repo} is routed" ;;
+      esac
+    fi
+  fi
+  if [[ -z "${why}" ]]; then
+    _gh_app_ssh_run "$@"
+    return
+  fi
+  if ! _gh_app_maybe_github "${host}"; then
+    # The ssh command's own -G says where it would really go (-o HostName, -F, ~/.ssh/config). No answer: refuse.
+    eff="$(_gh_app_ssh_run -G "${@:1:$#-1}" </dev/null 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')" || eff=""
+    if [[ -z "${eff}" ]]; then
+      _gh_app_err "refusing SSH to ${host}: ${why}, and the ssh command's -G gave no hostname, so it cannot tell if this is GitHub"
+      return 255
+    fi
+    eff="$(_gh_app_norm_host "${eff}")"
+    if ! _gh_app_maybe_github "${eff}"; then
+      _gh_app_ssh_run "$@"
+      return
+    fi
+    host="${host} (ssh resolves it to ${eff})"
+  fi
+  _gh_app_err "refusing SSH to ${host}: ${why}. An agent reads routed GitHub repos over HTTPS as the App."
+  _gh_app_err "this URL spelling was not mapped to HTTPS; use git@github.com:<owner>/<repo>.git or https://github.com/<owner>/<repo>.git"
+  return 255
+}
+
 _gh_app_main() {
   local cmd="${1:-}" item="" spec repo rc=0 tok line host="" proto="" path="" file exp now
   case "${cmd}" in
@@ -490,7 +664,16 @@ _gh_app_main() {
       _gh_app_token "$2" >/dev/null
       return
       ;;
-    git-credential)
+    git-config)
+      _gh_app_git_config
+      return
+      ;;
+    ssh-guard)
+      shift
+      _gh_app_ssh_guard "$@"
+      return
+      ;;
+    git-credential | git-credential-read)
       item="${2:-}"
       # Answer only a get for https://github.com/<path> whose repo routes to this item; ignore store/erase.
       while IFS= read -r line && [[ -n "${line}" ]]; do
@@ -502,14 +685,29 @@ _gh_app_main() {
         esac
       done
       [[ "${3:-}" == "get" ]] || return 0
-      [[ "${proto}" == "https" && "${host}" == "github.com" && "${item}" == op://* ]] || return 0
+      spec=""
       # The git wrapper sets credential.useHttpPath, so git sends path=; without it, refuse rather than guess.
-      repo="$(_gh_app_spec_repo "${path}")"
-      [[ -n "${repo}" ]] || return 0
-      spec="$(_gh_app_route "${repo}" 2>/dev/null)" || return 0
-      [[ "${spec}" == "${item}" ]] || return 0
-      tok="$(_gh_app_token "${item}")" || return 1
+      if [[ "${proto}" == "https" && "${host}" == "github.com" && "${item}" == op://* ]]; then
+        repo="$(_gh_app_spec_repo "${path}")"
+        if [[ -n "${repo}" ]]; then
+          spec="$(_gh_app_route "${repo}" 2>/dev/null)" || spec=""
+        fi
+      fi
+      if [[ -z "${spec}" || "${spec}" != "${item}" ]]; then
+        # The read helper is scoped to a routed URL: quit=1 stops git, else it would prompt or try another credential.
+        if [[ "${cmd}" == git-credential-read ]]; then
+          _gh_app_err "no App token for https://${host}/${path}: it does not route to ${item}; refusing"
+          printf 'quit=1\n'
+        fi
+        return 0
+      fi
+      if ! tok="$(_gh_app_token "${item}")"; then
+        [[ "${cmd}" == git-credential-read ]] && printf 'quit=1\n'
+        return 1
+      fi
       printf 'username=x-access-token\npassword=%s\n' "${tok}"
+      # Said only when a token is handed out, so it never claims App routing for a read that went another way.
+      [[ "${cmd}" == git-credential-read ]] && printf '[git] Reading %s as the GitHub App over HTTPS (gh-app-routes.conf).\n' "${repo}" >&2
       return 0
       ;;
     check)
@@ -559,6 +757,8 @@ _gh_app_main() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  # An inherited SHELLOPTS=xtrace would trace the token; the git-config helper also unsets it.
+  set +x
   set -uo pipefail
   _gh_app_main "$@"
   exit $?
