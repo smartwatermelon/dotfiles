@@ -550,14 +550,15 @@ _gh_app_norm_host() {
   printf '%s\n' "${h}"
 }
 
-# 0 when a normalised host is GitHub by name, or an IP literal (v4 dotted, decimal or hex, or v6), which could be GitHub.
+# 0 when a normalised host is GitHub by name or an IP literal (v6, or v4 of 1-4 parts, each decimal, octal or hex).
 _gh_app_maybe_github() {
+  local part='(0x[0-9a-f]*|[0-9]+)'
   case "$1" in
     github.com | ssh.github.com | www.github.com) return 0 ;;
     *:*) return 0 ;;
     *) ;;
   esac
-  [[ "$1" =~ ^[0-9.]+$ || "$1" =~ ^0x[0-9a-f.x]+$ ]]
+  [[ "$1" =~ ^(${part}\.){0,3}${part}$ ]]
 }
 
 # ssh-guard <ssh args>: GIT_SSH_COMMAND for an agent's git. It refuses SSH to a routed GitHub repo and runs git's ssh otherwise.
@@ -601,8 +602,12 @@ _gh_app_ssh_guard() {
     if [[ -z "${repo}" ]]; then
       why="its path cannot be parsed as owner/repo"
     else
-      _gh_app_route "${repo}" >/dev/null 2>&1 || rc=$?
-      ((rc != 1)) && why="${repo} is routed to a GitHub App (gh-app-routes.conf)"
+      _gh_app_route "${repo}" >/dev/null || rc=$?
+      case "${rc}" in
+        0) why="${repo} is routed to a GitHub App (gh-app-routes.conf)" ;;
+        1) ;;
+        *) why="route file ${file} is malformed, so it cannot tell if ${repo} is routed" ;;
+      esac
     fi
   fi
   if [[ -z "${why}" ]]; then

@@ -344,11 +344,17 @@ for sh in "${BASHES[@]}"; do
   _guarded "${ver}: scp form with a leading / in the path"
   # N1: GitHub by trailing-dot name, other case, or IP literal (v4, decimal, v6).
   for u in git@github.com.:smartwatermelon/super.git ssh://git@GitHub.com/smartwatermelon/super.git \
-    git@140.82.112.4:smartwatermelon/super.git git@2387406852:smartwatermelon/super.git \
+    git@140.82.112.4:smartwatermelon/super.git git@2387406852:smartwatermelon/super.git git@140.0x52.112.4:smartwatermelon/super.git \
     'ssh://git@[2606:50c0:8000::153]/smartwatermelon/super.git'; do
     _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote "${u}"
     _guarded "${ver}: N1 ${u}"
   done
+  _run "${sh}" "${HOME}/neutral" "${A}" GH_APP_ROUTES_FILE="${BAD_ROUTES}" -- ls-remote ssh://git@github.com:22/smartwatermelon/super.git
+  if [[ "${rc}" -ne 0 && -z "${ssh}" && "${err}" == *"is malformed"* && "${err}" != *"is routed to"* ]]; then
+    _pass "${ver}: malformed route file: SSH refused, and the error names the file, not a route"
+  else
+    _fail "${ver}: malformed route file: rc=${rc} ssh=[${ssh}] err=${err}"
+  fi
   _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote git@140.82.112.4:thirdparty/example.git
   _ssh "${ver}: N1 an unrouted repo at an IP still runs" "thirdparty/example.git"
   # N6: a . or .. segment in a GitHub path.
