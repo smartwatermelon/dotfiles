@@ -525,51 +525,107 @@ _gh_app_pct_decode() {
   printf '%b' "${s//%/\\x}"
 }
 
-# ssh-guard <ssh args>: git's GIT_SSH_COMMAND in agent sessions. Refuses SSH to a routed GitHub repo; else runs the real ssh.
-_gh_app_ssh_guard() {
-  local a host="" cmd="" path repo rc=0 file gh=0 orig="${_GIT_WRAPPER_SSH_ORIG:-}" prog="${_GIT_WRAPPER_SSH_PROG:-}"
-  for a in "$@"; do
-    [[ "${a}" == -G ]] && break
-  done
-  if [[ "${a:-}" != -G ]] && (($# >= 2)); then
-    host="${*: -2:1}"
-    cmd="${*: -1}"
-    host="$(_gh_app_lower "${host##*@}")"
-    case "${host}" in
-      github.com | ssh.github.com | www.github.com) gh=1 ;;
-      *) case "$(_gh_app_ssh_hostname "${host}")" in github.com | ssh.github.com | www.github.com) gh=1 ;; *) ;; esac ;;
-    esac
-  fi
-  if ((gh == 1)); then
-    path="${cmd#* }"
-    path="${path#\'}"
-    path="${path%\'}"
-    path="${path#/}"
-    repo="$(_gh_app_spec_repo "$(_gh_app_pct_decode "${path}")")"
-    file="$(_gh_app_routes_file)" || file=""
-    if [[ -z "${repo}" ]]; then
-      _gh_app_err "refusing SSH to GitHub path '${path}': cannot tell if it is routed to a GitHub App"
-      return 255
-    fi
-    if [[ -z "${file}" || ! -r "${file}" ]]; then
-      _gh_app_err "refusing SSH to GitHub ${repo}: route file ${file:-?} is missing or unreadable"
-      return 255
-    fi
-    _gh_app_route "${repo}" >/dev/null || rc=$?
-    if ((rc != 1)); then
-      _gh_app_err "refusing SSH to ${repo}: it is routed to a GitHub App (gh-app-routes.conf), so an agent reads it over HTTPS."
-      _gh_app_err "this URL spelling was not mapped to HTTPS; use git@github.com:${repo}.git or https://github.com/${repo}.git"
-      return 255
-    fi
+# Run the ssh git itself would pick, in git's order: GIT_SSH_COMMAND (as the wrapper recorded it), core.sshCommand, GIT_SSH, ssh.
+_gh_app_ssh_run() {
+  local orig="${_GIT_WRAPPER_SSH_ORIG:-}" prog="${_GIT_WRAPPER_SSH_PROG:-}"
+  if [[ -z "${orig}" ]]; then
+    orig="$(command git config --get core.sshCommand 2>/dev/null)" || orig=""
   fi
   if [[ -n "${orig}" ]]; then
-    exec sh -c "${orig} \"\$@\"" "${orig}" "$@"
+    sh -c "${orig} \"\$@\"" "${orig}" "$@"
   elif [[ -n "${prog}" ]]; then
-    exec "${prog}" "$@"
+    "${prog}" "$@"
+  else
+    ssh "$@"
   fi
-  orig="$(command git config --get core.sshCommand 2>/dev/null)" || orig=""
-  [[ -n "${orig}" ]] && exec sh -c "${orig} \"\$@\"" "${orig}" "$@"
-  exec ssh "$@"
+}
+
+# A host as ssh compares it: lowercase, no [ ] around an IPv6 literal, no trailing dot.
+_gh_app_norm_host() {
+  local h
+  h="$(_gh_app_lower "$1")"
+  h="${h#[}"
+  h="${h%]}"
+  while [[ "${h}" == *. ]]; do h="${h%.}"; done
+  printf '%s\n' "${h}"
+}
+
+# 0 when a normalised host is GitHub by name, or an IP literal (v4 dotted, decimal or hex, or v6), which could be GitHub.
+_gh_app_maybe_github() {
+  case "$1" in
+    github.com | ssh.github.com | www.github.com) return 0 ;;
+    *:*) return 0 ;;
+    *) ;;
+  esac
+  [[ "$1" =~ ^[0-9.]+$ || "$1" =~ ^0x[0-9a-f.x]+$ ]]
+}
+
+# ssh-guard <ssh args>: GIT_SSH_COMMAND for an agent's git. It refuses SSH to a routed GitHub repo and runs git's ssh otherwise.
+
+# The SSH guard is a second layer that gives a clear refusal; a text check on ssh arguments cannot be complete.
+
+# The boundary that stops an agent reading as Andrew over SSH is the sandbox's deny on the SSH private keys.
+
+# A routed, dotted (. or ..) or unparseable path, or no route file, is judged by the host the real ssh command reports with -G.
+_gh_app_ssh_guard() {
+  local a host cmd path seg file repo rc=0 why="" eff
+  for a in "$@"; do
+    # git's ssh-variant probe: run it as git would.
+    if [[ "${a}" == -G ]]; then
+      _gh_app_ssh_run "$@"
+      return
+    fi
+  done
+  if (($# < 2)); then
+    _gh_app_ssh_run "$@"
+    return
+  fi
+  host="${*: -2:1}"
+  host="$(_gh_app_norm_host "${host##*@}")"
+  cmd="${*: -1}"
+  path="${cmd#* }"
+  path="${path#\'}"
+  path="${path%\'}"
+  path="$(_gh_app_pct_decode "${path#/}")"
+  local -a segs=()
+  IFS=/ read -r -a segs <<<"${path}"
+  for seg in ${segs[@]+"${segs[@]}"}; do
+    [[ "${seg}" == . || "${seg}" == .. ]] && why="its path has a . or .. segment"
+  done
+  file="$(_gh_app_routes_file)" || file=""
+  if [[ -z "${why}" && (-z "${file}" || ! -r "${file}") ]]; then
+    why="route file ${file:-?} is missing or unreadable"
+  fi
+  if [[ -z "${why}" ]]; then
+    repo="$(_gh_app_spec_repo "${path}")"
+    if [[ -z "${repo}" ]]; then
+      why="its path cannot be parsed as owner/repo"
+    else
+      _gh_app_route "${repo}" >/dev/null 2>&1 || rc=$?
+      ((rc != 1)) && why="${repo} is routed to a GitHub App (gh-app-routes.conf)"
+    fi
+  fi
+  if [[ -z "${why}" ]]; then
+    _gh_app_ssh_run "$@"
+    return
+  fi
+  if ! _gh_app_maybe_github "${host}"; then
+    # The ssh command's own -G says where it would really go (-o HostName, -F, ~/.ssh/config). No answer: refuse.
+    eff="$(_gh_app_ssh_run -G "${@:1:$#-1}" </dev/null 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')" || eff=""
+    if [[ -z "${eff}" ]]; then
+      _gh_app_err "refusing SSH to ${host}: ${why}, and the ssh command's -G gave no hostname, so it cannot tell if this is GitHub"
+      return 255
+    fi
+    eff="$(_gh_app_norm_host "${eff}")"
+    if ! _gh_app_maybe_github "${eff}"; then
+      _gh_app_ssh_run "$@"
+      return
+    fi
+    host="${host} (ssh resolves it to ${eff})"
+  fi
+  _gh_app_err "refusing SSH to ${host}: ${why}. An agent reads routed GitHub repos over HTTPS as the App."
+  _gh_app_err "this URL spelling was not mapped to HTTPS; use git@github.com:<owner>/<repo>.git or https://github.com/<owner>/<repo>.git"
+  return 255
 }
 
 _gh_app_main() {

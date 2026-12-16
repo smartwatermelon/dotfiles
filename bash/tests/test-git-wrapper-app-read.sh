@@ -32,7 +32,7 @@ export GIT_CONFIG_NOSYSTEM=1
 # The network fence for every git in this test, children and !-aliases included.
 export GIT_ALLOW_PROTOCOL=file:ssh
 mkdir -p "${HOME}/neutral" "${TMPDIR}"
-unset GIT_ASKPASS SSH_ASKPASS GIT_TERMINAL_PROMPT GIT_SSH _GIT_WRAPPER_ACTIVE SHELLOPTS
+unset GIT_ASKPASS SSH_ASKPASS GIT_TERMINAL_PROMPT GIT_SSH _GIT_WRAPPER_ACTIVE
 unset CLAUDECODE CODEX_THREAD_ID CODEX_SESSION_ID _GIT_WRAPPER_SSH_ORIG _GIT_WRAPPER_SSH_PROG
 # A personal helper, as osxkeychain would be: routed URLs must never reach it.
 cat >"${HOME}/.gitconfig" <<'GITCONFIG_EOF'
@@ -75,13 +75,30 @@ STUB_DIR="${WORKDIR}/stub-bin"
 SSH_LOG="${WORKDIR}/ssh.log"
 ASK_LOG="${WORKDIR}/askpass.log"
 mkdir -p "${STUB_DIR}"
-# The "real" ssh git would run: answers git's -G variant probe, logs and refuses every connection.
+# The "real" ssh: -G prints the hostname, as ssh does; a connection is logged and refused. fake-noG cannot answer -G.
 cat >"${WORKDIR}/fake-ssh" <<STUB_EOF
 #!/usr/bin/env bash
-for a in "\$@"; do [[ "\${a}" == -G ]] && exit 0; done
-printf 'CONNECT via=%s %s\n' "\${GIT_SSH_COMMAND##*/}" "\$*" >>"${SSH_LOG}"
+self="\${0##*/}"
+g=0
+hn=""
+last=""
+for a in "\$@"; do
+  [[ "\${a}" == -G ]] && g=1
+  case "\${a}" in HostName=* | -oHostName=*) hn="\${a#*=}" ;; *) ;; esac
+  last="\${a}"
+done
+if ((g == 1)); then
+  [[ "\${self}" == fake-noG ]] && exit 1
+  h="\${hn:-\${last##*@}}"
+  # As ~/.ssh/config would: a github-* alias has HostName github.com.
+  [[ "\${h}" == github-* ]] && h=github.com
+  printf 'hostname %s\n' "\$(printf '%s' "\${h}" | tr '[:upper:]' '[:lower:]')"
+  exit 0
+fi
+printf 'CONNECT via=%s self=%s %s\n' "\${GIT_SSH_COMMAND##*/}" "\${self}" "\$*" >>"${SSH_LOG}"
 exit 255
 STUB_EOF
+for v in fake-ssh-core fake-ssh-prog fake-noG; do cp "${WORKDIR}/fake-ssh" "${WORKDIR}/${v}"; done
 cat >"${WORKDIR}/askpass" <<STUB_EOF
 #!/usr/bin/env bash
 echo "asked: \$*" >>"${ASK_LOG}"
@@ -103,7 +120,7 @@ h="$2"
 [[ "${h}" == -- ]] && h="$3"
 case "${h}" in github-*) echo "hostname github.com" ;; *) echo "hostname ${h}" ;; esac
 STUB_EOF
-chmod +x "${STUB_DIR}"/* "${WORKDIR}/fake-ssh" "${WORKDIR}/askpass"
+chmod +x "${STUB_DIR}"/* "${WORKDIR}"/fake-* "${WORKDIR}/askpass"
 export GIT_SSH_COMMAND="${WORKDIR}/fake-ssh"
 
 DRIVER="${WORKDIR}/driver.sh"
@@ -146,6 +163,17 @@ R_URL=git@github.com:smartwatermelon/super.git
 "${G}" -C "${WORKDIR}/work" remote add upstream git@github.com:thirdparty/example.git
 "${G}" "${MAP[@]}" clone -q "${R_URL}" "${WORKDIR}/work2"
 "${G}" -C "${WORKDIR}/work2" "${MAP[@]}" submodule update -q --init >/dev/null 2>&1
+# super2: superproject over file://, only its submodule (an absolute SSH URL) routed, so submodule tests are not vacuous.
+_bare smartwatermelon/super2
+"${G}" -C "${WORKDIR}/seed-smartwatermelon-super2" "${MAP[@]}" submodule add -q git@github.com:smartwatermelon/lib.git lib >/dev/null 2>&1
+_publish "${WORKDIR}/seed-smartwatermelon-super2"
+SUPER2="file://${GH}/smartwatermelon/super2.git"
+"${G}" clone -q "${SUPER2}" "${WORKDIR}/work3"
+"${G}" -C "${WORKDIR}/work3" "${MAP[@]}" submodule update -q --init >/dev/null 2>&1
+if [[ "$("${G}" -C "${WORKDIR}/work3/lib" config remote.origin.url)" != git@github.com:smartwatermelon/lib.git ]]; then
+  echo "FIXTURE BROKEN: work3/lib origin is not the routed SSH URL" >&2
+  exit 1
+fi
 "${G}" init -q "${WORKDIR}/unrouted"
 "${G}" -C "${WORKDIR}/unrouted" remote add origin git@github.com:twistedmelonman/example.git
 "${G}" init -q "${WORKDIR}/gitlab"
@@ -245,14 +273,15 @@ for sh in "${BASHES[@]}"; do
   _routed "${ver}: ls-remote <url>"
   _run "${sh}" "${HOME}/neutral" "${A}" -- clone "${R_URL}" dest
   _routed "${ver}: clone <ssh url> <dir>"
-  _run "${sh}" "${HOME}/neutral" "${A}" -- clone --recurse-submodules "${R_URL}" dest
-  _routed "${ver}: clone --recurse-submodules"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- clone --recurse-submodules "${SUPER2}" dest
+  _routed "${ver}: clone --recurse-submodules: superproject over file://, routed submodule over HTTPS"
+  rm -rf "${HOME}/neutral/dest"
   _run "${sh}" "${W}" "${A}" -- submodule update --init
   _routed "${ver}: submodule update --init: relative ../lib.git, name with a space"
   _run "${sh}" "${WORKDIR}/work2" "${A}" -- submodule update --init --recursive
   _routed "${ver}: nested submodule (../leaf.git inside ../lib.git)"
-  _run "${sh}" "${W}" "${A}" -- fetch --recurse-submodules
-  _routed "${ver}: fetch --recurse-submodules"
+  _run "${sh}" "${WORKDIR}/work3" "${A}" -- fetch --recurse-submodules=yes
+  _routed "${ver}: fetch --recurse-submodules: superproject over file://, routed submodule over HTTPS"
   for u in ssh://git@ssh.github.com:443/smartwatermelon/super.git ssh://git@github.com/smartwatermelon/sup%65r.git \
     ssh://git@github.com/smartwatermelon/super git+ssh://git@github.com/smartwatermelon/super.git; do
     _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote "${u}"
@@ -313,6 +342,60 @@ for sh in "${BASHES[@]}"; do
   _guarded "${ver}: per-repo route without .git"
   _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote git@github.com:/smartwatermelon/super.git
   _guarded "${ver}: scp form with a leading / in the path"
+  # N1: GitHub by trailing-dot name, other case, or IP literal (v4, decimal, v6).
+  for u in git@github.com.:smartwatermelon/super.git ssh://git@GitHub.com/smartwatermelon/super.git \
+    git@140.82.112.4:smartwatermelon/super.git git@2387406852:smartwatermelon/super.git \
+    'ssh://git@[2606:50c0:8000::153]/smartwatermelon/super.git'; do
+    _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote "${u}"
+    _guarded "${ver}: N1 ${u}"
+  done
+  _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote git@140.82.112.4:thirdparty/example.git
+  _ssh "${ver}: N1 an unrouted repo at an IP still runs" "thirdparty/example.git"
+  # N6: a . or .. segment in a GitHub path.
+  _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote ssh://git@github.com/thirdparty/../smartwatermelon/super.git
+  _guarded "${ver}: N6 thirdparty/../smartwatermelon"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote git@github.com:./smartwatermelon/super.git
+  _guarded "${ver}: N6 ./ segment"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote git@gitlab.com:a/../b.git
+  _ssh "${ver}: N6 dotted path on a non-GitHub host still runs" "gitlab.com"
+  # N2: the host the real ssh command would use, not the name in the URL.
+  _run "${sh}" "${HOME}/neutral" "${A}" GIT_SSH_COMMAND="${WORKDIR}/fake-ssh -o HostName=github.com" -- \
+    ls-remote git@notgithub:smartwatermelon/super.git
+  _guarded "${ver}: N2 caller GIT_SSH_COMMAND -o HostName=github.com"
+  "${G}" -C "${WORKDIR}/unrouted" config core.sshCommand "${WORKDIR}/fake-ssh -o HostName=github.com"
+  _run "${sh}" "${WORKDIR}/unrouted" "${A}" GIT_SSH_COMMAND= -- ls-remote git@notgithub:smartwatermelon/super.git
+  _guarded "${ver}: N2 repo-local core.sshCommand -o HostName=github.com"
+  "${G}" -C "${WORKDIR}/unrouted" config --unset core.sshCommand
+  _run "${sh}" "${HOME}/neutral" "${A}" GIT_SSH_COMMAND="${WORKDIR}/fake-noG" -- ls-remote git@notgithub:smartwatermelon/super.git
+  if [[ "${rc}" -ne 0 && "${err}" == *"gave no hostname"* && -z "${ssh}" ]]; then
+    _pass "${ver}: N2 ssh command with no -G answer: routed path refused, and it says why"
+  else
+    _fail "${ver}: N2 no -G: rc=${rc} ssh=[${ssh}] err=${err}"
+  fi
+  _run "${sh}" "${HOME}/neutral" "${A}" GIT_SSH_COMMAND="${WORKDIR}/fake-noG" -- ls-remote git@notgithub:thirdparty/x.git
+  _ssh "${ver}: N2 ssh command with no -G answer: unrouted path still runs" "self=fake-noG"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote git@gitlab.com:smartwatermelon/super.git
+  _ssh "${ver}: N2 a non-GitHub mirror with a routed owner's name still runs" "gitlab.com"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- -c ssh.variant=simple ls-remote git@github.com:SmartWatermelon/super.git
+  _guarded "${ver}: ssh.variant=simple"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- -c ssh.variant=putty ls-remote ssh://git@github.com:22/SmartWatermelon/super.git
+  _guarded "${ver}: ssh.variant=putty with a port"
+  # N3: a repo-local insteadOf of the same length as the wrapper's rule, pointing the routed owner at an IP.
+  "${G}" -C "${W}" config url.ssh://git@140.82.112.4/smartwatermelon/.insteadOf git@github.com:smartwatermelon/
+  _run "${sh}" "${W}" "${A}" -- fetch origin
+  if [[ -z "${ssh}" && ("${err}" == *"${NOHTTPS}"* || "${err}" == *"refusing SSH to"*) ]]; then
+    _pass "${ver}: N3 repo-local same-length insteadOf to an IP: no SSH"
+  else
+    _fail "${ver}: N3: rc=${rc} ssh=[${ssh}] err=${err}"
+  fi
+  "${G}" -C "${W}" config --unset url.ssh://git@140.82.112.4/smartwatermelon/.insteadOf
+  # N5: the guard runs git's own choice of ssh: core.sshCommand before GIT_SSH.
+  "${G}" -C "${WORKDIR}/unrouted" config core.sshCommand "${WORKDIR}/fake-ssh-core"
+  _run "${sh}" "${WORKDIR}/unrouted" "${A}" GIT_SSH_COMMAND= GIT_SSH="${WORKDIR}/fake-ssh-prog" -- fetch
+  _ssh "${ver}: N5 core.sshCommand beats GIT_SSH, as in git" "self=fake-ssh-core"
+  "${G}" -C "${WORKDIR}/unrouted" config --unset core.sshCommand
+  _run "${sh}" "${WORKDIR}/unrouted" "${A}" GIT_SSH_COMMAND= GIT_SSH="${WORKDIR}/fake-ssh-prog" -- fetch
+  _ssh "${ver}: N5 GIT_SSH when there is no core.sshCommand" "self=fake-ssh-prog"
   _run "${sh}" "${W}" "${A}" GH_APP_ROUTES_FILE=/nonexistent -- fetch
   if [[ "${err}" == *"no usable GitHub App routes"* && "${err}" == *"refusing SSH to"* && -z "${ssh}" ]]; then
     _pass "${ver}: missing route file: warning, and GitHub SSH refused"
