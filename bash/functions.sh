@@ -1614,7 +1614,7 @@ _bash_wrapper_inherited() {
 # executable mode.
 
 if _bash_wrapper_inherited "${HOME}/.config/bash/git-wrapper.sh" _git_wrapper_app_minter \
-  git _git_wrapper_restore_dir _git_wrapper_slug _git_wrapper_app_push _git_wrapper_app_read; then
+  git _git_wrapper_restore_dir _git_wrapper_slug _git_wrapper_app_push _git_wrapper_agent_cfg; then
   # Inherited via export -f and unchanged; it keeps no other state.
   :
 elif [[ -f "${HOME}/.config/bash/git-wrapper.sh" ]]; then

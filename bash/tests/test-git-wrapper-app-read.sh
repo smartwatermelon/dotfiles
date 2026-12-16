@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# git-wrapper routed reads (dev-env#277 A1): an agent's fetch, pull, clone and ls-remote of a routed repo go over HTTPS as the App.
+# git-wrapper agent reads (dev-env#277 A1): a routed owner's or repo's GitHub reads go over HTTPS as the App, never SSH.
 
-# Stub git logs each network call and runs a real `git credential fill` with the wrapper's -c options. Nothing leaves the machine.
+# Real git, but GIT_ALLOW_PROTOCOL=file:ssh and a fake ssh: an https read dies before connecting, so nothing leaves the machine.
 
-# KNOWN-BAD on origin/main: every routed case fails (plain SSH read, no App credential).
+# "transport 'https' not allowed" in stderr proves git chose HTTPS; the fake ssh logs every SSH connection git tried.
+
+# KNOWN-BAD on origin/main: every routed case fails (git connects over SSH).
 set -uo pipefail
 unset CDPATH
 
@@ -15,7 +17,7 @@ while IFS= read -r v; do [[ -n "${v}" ]] && unset "${v}"; done < <(/usr/bin/git 
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/git-app-read-test.XXXXXX")"
 trap 'rm -rf "${WORKDIR}"' EXIT
 
-REAL_GIT=/usr/bin/git
+G=/usr/bin/git
 fail=0
 _pass() { echo "  PASS: $1"; }
 _fail() {
@@ -27,13 +29,15 @@ export HOME="${WORKDIR}/home"
 export XDG_CACHE_HOME="${WORKDIR}/cache"
 export TMPDIR="${WORKDIR}/tmp"
 export GIT_CONFIG_NOSYSTEM=1
+# The network fence for every git in this test, children and !-aliases included.
+export GIT_ALLOW_PROTOCOL=file:ssh
 mkdir -p "${HOME}/neutral" "${TMPDIR}"
-unset GIT_ASKPASS SSH_ASKPASS GIT_TERMINAL_PROMPT _GIT_WRAPPER_ACTIVE
-unset CLAUDECODE CODEX_THREAD_ID CODEX_SESSION_ID
-# A URL-scoped personal helper, as osxkeychain could be: the wrapper's reset must silence it too.
+unset GIT_ASKPASS SSH_ASKPASS GIT_TERMINAL_PROMPT GIT_SSH _GIT_WRAPPER_ACTIVE SHELLOPTS
+unset CLAUDECODE CODEX_THREAD_ID CODEX_SESSION_ID _GIT_WRAPPER_SSH_ORIG _GIT_WRAPPER_SSH_PROG
+# A personal helper, as osxkeychain would be: routed URLs must never reach it.
 cat >"${HOME}/.gitconfig" <<'GITCONFIG_EOF'
-[credential "https://github.com"]
-	helper = "!f() { echo username=me; echo password=personal; }; f"
+[credential]
+	helper = "!f() { [ \"$1\" = get ] || exit 0; echo username=me; echo password=personal; }; f"
 [alias]
 	fp = fetch --prune
 GITCONFIG_EOF
@@ -41,8 +45,9 @@ GITCONFIG_EOF
 ITEM='op://Automation/test app'
 ITEM2='op://Automation/other app'
 export GH_APP_ROUTES_FILE="${WORKDIR}/routes.conf"
-printf 'smartwatermelon/*\t%s\notherorg/tool\t%s\nsmartwatermelon/broken no-tab\n*\t%s\n' \
-  "${ITEM}" "${ITEM2}" "${ITEM}" >"${GH_APP_ROUTES_FILE}"
+printf 'smartwatermelon/*\t%s\notherorg/tool\t%s\n*\t%s\n' "${ITEM}" "${ITEM2}" "${ITEM}" >"${GH_APP_ROUTES_FILE}"
+BAD_ROUTES="${WORKDIR}/bad-routes.conf"
+printf 'smartwatermelon/* %s\n' "${ITEM}" >"${BAD_ROUTES}"
 # Built in two parts so secret scanners skip the fake.
 TOK="ghs_read"".tok-3"
 TOK2="ghs_read"".tok-4"
@@ -63,39 +68,21 @@ _seed_cache() {
   chmod 600 "${CACHE_FILE}" "${CACHE_FILE2}"
 }
 
-# The stub intercepts only network subcommands; everything else (config, ls-remote --get-url) is the real git.
-LOG="${WORKDIR}/read.log"
 STUB_DIR="${WORKDIR}/stub-bin"
+SSH_LOG="${WORKDIR}/ssh.log"
+ASK_LOG="${WORKDIR}/askpass.log"
 mkdir -p "${STUB_DIR}"
-cat >"${STUB_DIR}/git" <<STUB_EOF
+# The "real" ssh git would run: answers git's -G variant probe, logs and refuses every connection.
+cat >"${WORKDIR}/fake-ssh" <<STUB_EOF
 #!/usr/bin/env bash
-orig=("\$@")
-cfg=()
-dir=.
-while [[ "\${1:-}" == -c || "\${1:-}" == -C ]]; do
-  if [[ "\$1" == -c ]]; then cfg+=(-c "\$2"); else dir="\$2"; fi
-  shift 2
-done
-net=0
-case "\${1:-} \${2:-}" in
-  "fetch "* | "fp "* | "pull "* | "clone "* | "remote update"* | "submodule update"*) net=1 ;;
-  "ls-remote "*) [[ " \$* " == *" --get-url "* ]] || net=1 ;;
-  *) ;;
-esac
-((net == 1)) || exec ${REAL_GIT} "\${orig[@]}"
-printf 'argv=%s\n' "\${orig[*]}" >>"${LOG}"
-printf 'env=prompt:%s askpass:[%s]\n' "\${GIT_TERMINAL_PROMPT-unset}" "\${GIT_ASKPASS-unset}" >>"${LOG}"
-for p in \${STUB_PATHS:-smartwatermelon/claude-wrapper.git}; do
-  pw="\$(printf 'protocol=https\nhost=github.com\npath=%s\n\n' "\${p}" \
-    | GIT_TERMINAL_PROMPT=0 ${REAL_GIT} \${cfg[@]+"\${cfg[@]}"} credential fill 2>/dev/null | sed -n 's/^password=//p')"
-  echo "cred[\${p}]=\${pw}" >>"${LOG}"
-done
-for u in \${STUB_URLS:-}; do
-  echo "url[\${u}]=\$(cd "\${dir}" && ${REAL_GIT} \${cfg[@]+"\${cfg[@]}"} ls-remote --get-url "\${u}")" >>"${LOG}"
-done
-# What a real ls-remote prints, so the test can see the wrapper adds nothing to stdout.
-[[ "\$1" == ls-remote ]] && printf '0123abcd\tHEAD\n'
-exit 0
+for a in "\$@"; do [[ "\${a}" == -G ]] && exit 0; done
+printf 'CONNECT via=%s %s\n' "\${GIT_SSH_COMMAND##*/}" "\$*" >>"${SSH_LOG}"
+exit 255
+STUB_EOF
+cat >"${WORKDIR}/askpass" <<STUB_EOF
+#!/usr/bin/env bash
+echo "asked: \$*" >>"${ASK_LOG}"
+echo nope
 STUB_EOF
 printf '#!/usr/bin/env bash\nexit 1\n' >"${STUB_DIR}/op"
 printf '#!/usr/bin/env bash\nexit 6\n' >"${STUB_DIR}/curl"
@@ -105,7 +92,7 @@ cat >"${STUB_DIR}/hostname" <<'STUB_EOF'
 #!/usr/bin/env bash
 printf '%s\n' "${STUB_HOST:-ASIAGO}"
 STUB_EOF
-# ssh stub (ssh -G only): a github-* alias has HostName github.com; any other host is itself. Never the real ~/.ssh/config.
+# ssh on PATH answers only -G (alias lookup): a github-* alias has HostName github.com. Never the real ~/.ssh/config.
 cat >"${STUB_DIR}/ssh" <<'STUB_EOF'
 #!/usr/bin/env bash
 [[ "$1" == -G ]] || exit 255
@@ -113,38 +100,57 @@ h="$2"
 [[ "${h}" == -- ]] && h="$3"
 case "${h}" in github-*) echo "hostname github.com" ;; *) echo "hostname ${h}" ;; esac
 STUB_EOF
-chmod +x "${STUB_DIR}"/*
+chmod +x "${STUB_DIR}"/* "${WORKDIR}/fake-ssh" "${WORKDIR}/askpass"
+export GIT_SSH_COMMAND="${WORKDIR}/fake-ssh"
 
 DRIVER="${WORKDIR}/driver.sh"
 {
   printf 'source %q\n' "${WRAPPER}"
-  cat <<'DRIVER_EOF'
-git "$@"
-DRIVER_EOF
+  printf 'git "$@"\n'
 } >"${DRIVER}"
 
-R_URL=git@github.com:smartwatermelon/claude-wrapper.git
-APP_URL=https://github.com/smartwatermelon/claude-wrapper.git
-_mkrepo() {
-  "${REAL_GIT}" init -q "${WORKDIR}/$1"
-  "${REAL_GIT}" -C "${WORKDIR}/$1" remote add origin "$2"
+# Fixture: smartwatermelon/super has submodule "my mod" (../lib.git), which nests leafdir (../leaf.git). Local bare repos.
+GH="${WORKDIR}/gh"
+MAP=(-c "url.file://${GH}/.insteadOf=git@github.com:" -c user.name=t -c user.email=t@example.invalid)
+_bare() {
+  "${G}" init -q --bare "${GH}/$1.git"
+  "${G}" -C "${GH}/$1.git" symbolic-ref HEAD refs/heads/main
+  "${G}" "${MAP[@]}" clone -q "git@github.com:$1.git" "${WORKDIR}/seed-${1//\//-}" 2>/dev/null
+  "${G}" -C "${WORKDIR}/seed-${1//\//-}" checkout -q -b main
 }
-_mkrepo routed "${R_URL}"
-"${REAL_GIT}" -C "${WORKDIR}/routed" remote add upstream git@github.com:thirdparty/example.git
-"${REAL_GIT}" -C "${WORKDIR}/routed" remote add tool git@github.com:otherorg/tool.git
-"${REAL_GIT}" -C "${WORKDIR}/routed" config submodule.lib.url git@github.com:smartwatermelon/lib.git
-_mkrepo sshalias git@github-alias:SmartWatermelon/claude-wrapper.git
-_mkrepo httpsurl https://github.com/smartwatermelon/claude-wrapper.git
-"${REAL_GIT}" -C "${WORKDIR}/httpsurl" config url.ssh://elsewhere/.insteadOf https://github.com/
-_mkrepo unrouted git@github.com:twistedmelonman/example.git
-_mkrepo gitlab git@gitlab.com:smartwatermelon/claude-wrapper.git
-"${REAL_GIT}" init -q --bare "${WORKDIR}/bare.git"
-_mkrepo local "${WORKDIR}/bare.git"
-_mkrepo broken git@github.com:smartwatermelon/broken.git
-_mkrepo gitmodules "${R_URL}"
-printf '[submodule "mod"]\n\tpath = mod\n\turl = git@github.com:smartwatermelon/mod.git\n' >"${WORKDIR}/gitmodules/.gitmodules"
+_publish() {
+  "${G}" -C "$1" add -A
+  "${G}" -C "$1" "${MAP[@]}" commit -q --allow-empty -m seed
+  "${G}" -C "$1" "${MAP[@]}" push -q origin HEAD:refs/heads/main
+}
+_bare smartwatermelon/leaf
+_publish "${WORKDIR}/seed-smartwatermelon-leaf"
+_bare smartwatermelon/lib
+"${G}" -C "${WORKDIR}/seed-smartwatermelon-lib" "${MAP[@]}" submodule add -q ../leaf.git leafdir >/dev/null 2>&1
+"${G}" -C "${WORKDIR}/seed-smartwatermelon-lib" config -f .gitmodules submodule.leafdir.url ../leaf.git
+_publish "${WORKDIR}/seed-smartwatermelon-lib"
+_bare smartwatermelon/super
+"${G}" -C "${WORKDIR}/seed-smartwatermelon-super" "${MAP[@]}" submodule add -q --name "my mod" ../lib.git "my mod" >/dev/null 2>&1
+"${G}" -C "${WORKDIR}/seed-smartwatermelon-super" config -f .gitmodules "submodule.my mod.url" ../lib.git
+_publish "${WORKDIR}/seed-smartwatermelon-super"
+R_URL=git@github.com:smartwatermelon/super.git
+# work: submodules not initialised. work2: "my mod" initialised (by Andrew's own git), its nested leafdir not.
+"${G}" "${MAP[@]}" clone -q "${R_URL}" "${WORKDIR}/work"
+"${G}" -C "${WORKDIR}/work" remote add upstream git@github.com:thirdparty/example.git
+"${G}" "${MAP[@]}" clone -q "${R_URL}" "${WORKDIR}/work2"
+"${G}" -C "${WORKDIR}/work2" "${MAP[@]}" submodule update -q --init >/dev/null 2>&1
+"${G}" init -q "${WORKDIR}/unrouted"
+"${G}" -C "${WORKDIR}/unrouted" remote add origin git@github.com:twistedmelonman/example.git
+"${G}" init -q "${WORKDIR}/gitlab"
+"${G}" -C "${WORKDIR}/gitlab" remote add origin git@gitlab.com:smartwatermelon/super.git
+"${G}" init -q "${WORKDIR}/local"
+"${G}" -C "${WORKDIR}/local" remote add origin "${GH}/smartwatermelon/super.git"
+if [[ ! -e "${WORKDIR}/work2/my mod/.git" || -e "${WORKDIR}/work2/my mod/leafdir/.git" ]]; then
+  echo "FIXTURE BROKEN: work2 submodules are not in the expected state" >&2
+  exit 1
+fi
 
-# _run BASH CWD [VAR=VALUE ...] -- ARGS: sets rc, out, err, log (the stub's network log).
+# _run BASH CWD [VAR=VALUE ...] -- ARGS: sets rc, out, err, ssh (the fake ssh's connection log). STDIN_FILE feeds stdin.
 _run() {
   local sh="$1" cwd="$2"
   shift 2
@@ -154,151 +160,257 @@ _run() {
     shift
   done
   shift
-  : >"${LOG}"
+  : >"${SSH_LOG}"
+  : >"${ASK_LOG}"
   (cd "${cwd}" && env ${assigns[@]+"${assigns[@]}"} PATH="${STUB_DIR}:${PATH}" "${sh}" "${DRIVER}" "$@") \
-    >"${WORKDIR}/out" 2>"${WORKDIR}/err"
+    <"${STDIN_FILE:-/dev/null}" >"${WORKDIR}/out" 2>"${WORKDIR}/err"
   rc=$?
   out="$(cat "${WORKDIR}/out")"
   err="$(cat "${WORKDIR}/err")"
-  log="$(cat "${LOG}")"
+  ssh="$(cat "${SSH_LOG}")"
 }
-
-# _expect_app LABEL: rc 0, repo-scoped App helper after a reset, prompts off, token only via the helper, never in argv/stdout/stderr.
-RK="credential.${APP_URL}"
-_expect_app() {
-  local label="$1" argv="${log%%$'\n'*}"
-  if [[ "${rc}" -eq 0 && "${argv}" == *" -c ${RK}.helper= -c ${RK}.helper=!"* && "${argv}" == *" -c ${RK}.useHttpPath=true "*
-    && "${log}" == *"cred[smartwatermelon/claude-wrapper.git]=${TOK}"* && "${log}" == *"prompt:0 askpass:[]"*
-    && "${argv}" != *" credential.helper="* && "${err}" == *"as the GitHub App over HTTPS"*
-    && "${argv}" != *"${TOK}"* && "${out}" != *"${TOK}"* && "${err}" != *"${TOK}"* ]]; then
-    _pass "${label}"
+NOHTTPS="transport 'https' not allowed"
+# _routed LABEL: git chose HTTPS (the fence stopped it) and tried no SSH.
+_routed() {
+  if [[ "${err}" == *"${NOHTTPS}"* && -z "${ssh}" && "${err}" != *"refusing SSH"* ]]; then
+    _pass "$1"
   else
-    _fail "${label}: rc=${rc} log=${log} err=${err}"
+    _fail "$1: rc=${rc} ssh=[${ssh}] err=${err}"
   fi
 }
-# _expect_plain LABEL ARGV: git ran exactly as called, with no App config or message.
-_expect_plain() {
-  local label="$1" want="$2"
-  if [[ "${rc}" -eq 0 && "${log}" == "argv=${want}"$'\n'* && "${err}" != *"GitHub App"* ]]; then
-    _pass "${label}"
+# _guarded LABEL: the SSH guard refused the connection; the real ssh never ran.
+_guarded() {
+  if [[ "${rc}" -ne 0 && "${err}" == *"refusing SSH to"* && -z "${ssh}" ]]; then
+    _pass "$1"
   else
-    _fail "${label}: rc=${rc} log=${log} err=${err}"
+    _fail "$1: rc=${rc} ssh=[${ssh}] err=${err}"
   fi
 }
-_has() {
-  local label="$1" want="$2"
-  if [[ "${log}" == *"${want}"* ]]; then _pass "${label}"; else _fail "${label}: want [${want}] in log=${log}"; fi
+# _ssh LABEL WANT: git reached the real ssh with WANT in its arguments, with no App or warning output.
+_ssh() {
+  if [[ "${ssh}" == *"$2"* && "${err}" != *"GitHub App"* && "${err}" != *"${NOHTTPS}"* ]]; then
+    _pass "$1"
+  else
+    _fail "$1: rc=${rc} ssh=[${ssh}] err=${err}"
+  fi
 }
 
 A=CLAUDECODE=1
+CRED_IN="${WORKDIR}/cred.in"
+_cred_in() { printf 'protocol=https\nhost=github.com\npath=%s\n%s\n' "$1" "${2:-}" >"${CRED_IN}"; }
 BASHES=("${BASH}")
 [[ -x /bin/bash && "${BASH}" != /bin/bash ]] && BASHES+=(/bin/bash)
 for sh in "${BASHES[@]}"; do
   ver="$("${sh}" -c "echo \${BASH_VERSION}")"
   echo "--- ${sh} (${ver})"
   _seed_cache
-  before="$("${REAL_GIT}" -C "${WORKDIR}/routed" config --list --local)"
+  W="${WORKDIR}/work"
+  before="$("${G}" -C "${W}" config --list --local)"
 
-  _run "${sh}" "${WORKDIR}/routed" "${A}" STUB_URLS="${R_URL} origin" -- fetch
-  _expect_app "${ver}: fetch on a routed SSH repo goes as the App"
-  _has "${ver}: fetch: origin rewrites to HTTPS" "url[origin]=${APP_URL}"
-  after="$("${REAL_GIT}" -C "${WORKDIR}/routed" config --list --local)"
-  if [[ "${before}" == "${after}" ]]; then _pass "${ver}: repo config unchanged"; else _fail "${ver}: config changed: ${after}"; fi
-  _run "${sh}" "${HOME}/neutral" "${A}" STUB_URLS=origin -- -C "${WORKDIR}/routed" fetch
-  _expect_app "${ver}: git -C <dir> fetch is routed"
-  _run "${sh}" "${WORKDIR}/routed" "${A}" -- fetch origin main:refs/remotes/origin/main
-  _expect_app "${ver}: fetch <remote> <refspec> is routed"
-  _run "${sh}" "${WORKDIR}/routed" "${A}" STUB_URLS="origin upstream tool" \
-    STUB_PATHS="smartwatermelon/claude-wrapper.git otherorg/tool.git thirdparty/example.git" -- fetch --all
-  _expect_app "${ver}: fetch --all is routed"
-  _has "${ver}: fetch --all: unrouted remote keeps SSH" "url[upstream]=git@github.com:thirdparty/example.git"
-  _has "${ver}: fetch --all: second owner's remote rewrites" "url[tool]=https://github.com/otherorg/tool.git"
-  _has "${ver}: fetch --all: second owner gets its own App token" "cred[otherorg/tool.git]=${TOK2}"
-  _has "${ver}: fetch --all: unrouted repo keeps Andrew's own helper, no App token" "cred[thirdparty/example.git]=personal"
-  _run "${sh}" "${WORKDIR}/routed" "${A}" -- pull --ff-only
-  _expect_app "${ver}: pull --ff-only is routed"
-  _run "${sh}" "${WORKDIR}/routed" "${A}" -- fetch --depth 1 origin
-  _expect_app "${ver}: fetch --depth 1 origin: the option value is not read as the repository"
-  _run "${sh}" "${WORKDIR}/routed" "${A}" -- remote update
-  _expect_app "${ver}: remote update is routed"
-  _run "${sh}" "${WORKDIR}/routed" "${A}" -- fp
-  _expect_app "${ver}: an alias that expands to fetch is routed"
-  _run "${sh}" "${WORKDIR}/routed" "${A}" STUB_URLS=git@github.com:smartwatermelon/lib.git -- submodule update
-  _expect_app "${ver}: submodule update is routed"
-  _has "${ver}: submodule URL rewrites" "url[git@github.com:smartwatermelon/lib.git]=https://github.com/smartwatermelon/lib.git"
-  _run "${sh}" "${WORKDIR}/gitmodules" "${A}" STUB_URLS=git@github.com:smartwatermelon/mod.git -- submodule update --init
-  _expect_app "${ver}: submodule update --init routes a URL that is only in .gitmodules"
-  _has "${ver}: .gitmodules URL rewrites" "url[git@github.com:smartwatermelon/mod.git]=https://github.com/smartwatermelon/mod.git"
-  _run "${sh}" "${WORKDIR}/routed" "${A}" -- fetch --recurse-submodules
-  _expect_app "${ver}: fetch --recurse-submodules is routed"
-  _run "${sh}" "${WORKDIR}/routed" "${A}" STUB_URLS=origin -- ls-remote origin
-  _expect_app "${ver}: ls-remote origin is routed"
-  if [[ "${out}" == $'0123abcd\tHEAD' ]]; then _pass "${ver}: ls-remote stdout passes through unchanged"; else _fail "${ver}: stdout=[${out}]"; fi
-  _run "${sh}" "${HOME}/neutral" "${A}" STUB_URLS="${R_URL}" -- ls-remote "${R_URL}"
-  _expect_app "${ver}: ls-remote <url> outside a repo is routed"
-  _has "${ver}: ls-remote <url> rewrites" "url[${R_URL}]=${APP_URL}"
-  _run "${sh}" "${HOME}/neutral" "${A}" STUB_URLS="${R_URL}" -- clone "${R_URL}" dest
-  _expect_app "${ver}: clone <ssh url> <dir> is routed by the URL's owner"
-  _run "${sh}" "${WORKDIR}/sshalias" "${A}" -- fetch
-  _expect_app "${ver}: ~/.ssh/config alias of github.com is routed"
-  _run "${sh}" "${WORKDIR}/routed" CODEX_SESSION_ID=s1 -- fetch
-  _expect_app "${ver}: Codex agent fetch is routed"
-  _run "${sh}" "${WORKDIR}/routed" "${A}" STUB_HOST=arich-mac -- fetch
-  _expect_app "${ver}: agent on arich-mac is routed, as push is"
-
-  # Not routed: Andrew's shell, unrouted owners, other hosts, local paths, offline remote subcommands.
-  _run "${sh}" "${WORKDIR}/routed" -- fetch
-  _expect_plain "${ver}: no agent: fetch runs unchanged" "fetch"
-  _run "${sh}" "${HOME}/neutral" -- clone "${R_URL}" dest
-  _expect_plain "${ver}: no agent: clone runs unchanged" "clone ${R_URL} dest"
-  _run "${sh}" "${WORKDIR}/unrouted" "${A}" -- fetch
-  _expect_plain "${ver}: agent: unrouted owner fetch keeps SSH" "fetch"
-  _run "${sh}" "${HOME}/neutral" "${A}" -- clone git@github.com:thirdparty/example.git dest
-  _expect_plain "${ver}: agent: unrouted owner clone keeps SSH" "clone git@github.com:thirdparty/example.git dest"
-  _run "${sh}" "${WORKDIR}/gitlab" "${A}" -- fetch
-  _expect_plain "${ver}: agent: non-GitHub remote untouched" "fetch"
-  _run "${sh}" "${WORKDIR}/local" "${A}" -- pull --ff-only
-  _expect_plain "${ver}: agent: local-path remote untouched" "pull --ff-only"
-  _run "${sh}" "${WORKDIR}/routed" "${A}" -- status --short
-  if [[ "${rc}" -eq 0 && -z "${log}" && "${err}" != *"GitHub App"* ]]; then
-    _pass "${ver}: agent: non-network commands untouched"
+  # Routed: whatever the command shape, git ends up on HTTPS.
+  _run "${sh}" "${W}" "${A}" -- fetch
+  _routed "${ver}: fetch"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- -C "${W}" fetch
+  _routed "${ver}: git -C <dir> fetch"
+  _run "${sh}" "${W}" "${A}" -- fetch origin main:refs/remotes/origin/x
+  _routed "${ver}: fetch <remote> <refspec>"
+  _run "${sh}" "${W}" "${A}" -- fetch --all
+  if [[ "${err}" == *"${NOHTTPS}"* && "${ssh}" == *"thirdparty/example.git"* && "${ssh}" != *smartwatermelon* ]]; then
+    _pass "${ver}: fetch --all: routed remote HTTPS, unrouted remote still SSH"
   else
-    _fail "${ver}: status: rc=${rc} log=${log} err=${err}"
+    _fail "${ver}: fetch --all: ssh=[${ssh}] err=${err}"
   fi
-
-  # Fail closed: a routed read that cannot be made as the App never falls back to SSH.
-  _run "${sh}" "${WORKDIR}/httpsurl" "${A}" -- fetch
-  if [[ "${rc}" -ne 0 && -z "${log}" && "${err}" == *"did not rewrite to https://github.com"* ]]; then
-    _pass "${ver}: a user insteadOf that moves a routed URL off github.com refuses"
+  _run "${sh}" "${W}" "${A}" -- pull --ff-only
+  _routed "${ver}: pull --ff-only"
+  _run "${sh}" "${W}" "${A}" -- remote update
+  if [[ "${err}" == *"${NOHTTPS}"* && "${ssh}" == *"thirdparty/example.git"* && "${ssh}" != *smartwatermelon* ]]; then
+    _pass "${ver}: remote update: routed remote HTTPS, unrouted remote still SSH"
   else
-    _fail "${ver}: insteadOf: rc=${rc} log=${log} err=${err}"
+    _fail "${ver}: remote update: ssh=[${ssh}] err=${err}"
   fi
-  _run "${sh}" "${WORKDIR}/broken" "${A}" -- fetch
-  if [[ "${rc}" -ne 0 && -z "${log}" && "${err}" == *"malformed"* ]]; then _pass "${ver}: malformed route refuses"; else _fail "${ver}: broken: rc=${rc} err=${err}"; fi
-  rm -f "${CACHE_FILE}" "${CACHE_FILE2}"
-  _run "${sh}" "${WORKDIR}/routed" "${A}" -- remote -v
-  if [[ "${rc}" -eq 0 && -z "${log}" && "${err}" != *"GitHub App"* ]]; then
-    _pass "${ver}: remote -v needs no token"
-  else
-    _fail "${ver}: remote -v: rc=${rc} err=${err}"
-  fi
-  # With no token to mint, these must still run: none of them reads a routed repo.
-  for cmd in "ls-remote --get-url origin" "fetch git@github.com:thirdparty/example.git" "fetch ${WORKDIR}/bare.git" "fetch ."; do
-    read -r -a words <<<"${cmd}"
-    _run "${sh}" "${HOME}/neutral" "${A}" -- -C "${WORKDIR}/routed" "${words[@]}"
-    if [[ "${rc}" -eq 0 && "${err}" != *"GitHub App"* && "${log}" != *"credential."* ]]; then
-      _pass "${ver}: ${cmd%% /*} in a routed repo needs no token"
-    else
-      _fail "${ver}: ${cmd}: rc=${rc} log=${log} err=${err}"
-    fi
+  _run "${sh}" "${W}" "${A}" -- fp
+  _routed "${ver}: alias fp = fetch --prune"
+  _run "${sh}" "${W}" "${A}" -- -c 'alias.sync=!git fetch origin' sync
+  _routed "${ver}: !-alias running git fetch (real git from the exec path)"
+  _run "${sh}" "${W}" "${A}" -- ls-remote origin
+  _routed "${ver}: ls-remote origin"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote "${R_URL}"
+  _routed "${ver}: ls-remote <url>"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- clone "${R_URL}" dest
+  _routed "${ver}: clone <ssh url> <dir>"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- clone --recurse-submodules "${R_URL}" dest
+  _routed "${ver}: clone --recurse-submodules"
+  _run "${sh}" "${W}" "${A}" -- submodule update --init
+  _routed "${ver}: submodule update --init: relative ../lib.git, name with a space"
+  _run "${sh}" "${WORKDIR}/work2" "${A}" -- submodule update --init --recursive
+  _routed "${ver}: nested submodule (../leaf.git inside ../lib.git)"
+  _run "${sh}" "${W}" "${A}" -- fetch --recurse-submodules
+  _routed "${ver}: fetch --recurse-submodules"
+  for u in ssh://git@ssh.github.com:443/smartwatermelon/super.git ssh://git@github.com/smartwatermelon/sup%65r.git \
+    ssh://git@github.com/smartwatermelon/super git+ssh://git@github.com/smartwatermelon/super.git; do
+    _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote "${u}"
+    _routed "${ver}: ls-remote ${u}"
   done
-  for cmd in fetch "ls-remote origin" "clone ${R_URL} dest"; do
+  _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote git@github.com:smartwatermelon/super.git/
+  _routed "${ver}: ls-remote <url>/ (trailing slash)"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- -C "${W}" fetch --multiple origin
+  _routed "${ver}: fetch --multiple origin (git takes only remote names here)"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote git@github.com:otherorg/tool.git
+  _routed "${ver}: per-repo route (otherorg/tool.git)"
+  # Shapes the old argv parser missed (review finding 8).
+  _run "${sh}" "${HOME}/neutral" "${A}" -- clone --bran main "${R_URL}" dest
+  _routed "${ver}: clone --bran main (abbreviated option)"
+  _run "${sh}" "${WORKDIR}/unrouted" "${A}" -- fetch --dep 1 "${R_URL}"
+  _routed "${ver}: fetch --dep 1 <url> (abbreviated option)"
+  _run "${sh}" "${W}" "${A}" -- --attr-source HEAD ls-remote "${R_URL}"
+  _routed "${ver}: --attr-source HEAD ls-remote <url>"
+  _run "${sh}" "${WORKDIR}/unrouted" "${A}" -- pull --cleanup strip "${R_URL}"
+  _routed "${ver}: pull --cleanup strip <url>"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- -c alias.ls-remote=status ls-remote "${R_URL}"
+  _routed "${ver}: alias named like a builtin"
+  _run "${sh}" "${WORKDIR}/unrouted" "${A}" -- remote add -f r2 "${R_URL}"
+  _routed "${ver}: remote add -f"
+  "${G}" -C "${WORKDIR}/unrouted" remote remove r2 2>/dev/null
+  _run "${sh}" "${W}" "${A}" -- remote set-head origin -a
+  _routed "${ver}: remote set-head -a"
+  _run "${sh}" "${WORKDIR}/unrouted" "${A}" -- submodule add "${R_URL}" sub
+  _routed "${ver}: submodule add <url>"
+  rm -rf "${WORKDIR}/unrouted/sub" "${WORKDIR}/unrouted/.git/modules"
+  "${G}" -C "${WORKDIR}/unrouted" rm -q --cached -r sub .gitmodules >/dev/null 2>&1
+  rm -f "${WORKDIR}/unrouted/.gitmodules"
+  _run "${sh}" "${W}" CODEX_SESSION_ID=s1 -- fetch
+  _routed "${ver}: Codex agent fetch"
+  _run "${sh}" "${W}" "${A}" STUB_HOST=arich-mac -- fetch
+  _routed "${ver}: agent on arich-mac, as push is"
+  _run "${sh}" "${W}" "${A}" -- -c help.autocorrect=1 fecth origin
+  if [[ "${rc}" -ne 0 && "${err}" == *"not a git command"* && "${err}" != *"${NOHTTPS}"* && -z "${ssh}" ]]; then
+    _pass "${ver}: typo is not autocorrected into a fetch"
+  else
+    _fail "${ver}: autocorrect: rc=${rc} ssh=[${ssh}] err=${err}"
+  fi
+  # submodule init records submodule URLs (git's own behaviour); nothing of the wrapper's may land in the repo config.
+  after="$("${G}" -C "${W}" config --list --local)"
+  if [[ "${after}" != *"https://github.com"* && "${after}" != *credential* && "${after}" != *insteadof*
+    && "$(grep '^remote\.' <<<"${before}")" == "$(grep '^remote\.' <<<"${after}")" ]]; then
+    _pass "${ver}: repo config holds no rewrite, credential or changed remote"
+  else
+    _fail "${ver}: config: before=${before} after=${after}"
+  fi
+
+  # Spellings no prefix rule covers: the SSH guard refuses them, loudly.
+  _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote git@github-alias:smartwatermelon/super.git
+  _guarded "${ver}: ~/.ssh/config alias of github.com"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote git@github.com:SmartWatermelon/super.git
+  _guarded "${ver}: owner in another case"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote git@github.com:otherorg/tool
+  _guarded "${ver}: per-repo route without .git"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote git@github.com:/smartwatermelon/super.git
+  _guarded "${ver}: scp form with a leading / in the path"
+  _run "${sh}" "${W}" "${A}" GH_APP_ROUTES_FILE=/nonexistent -- fetch
+  if [[ "${err}" == *"no usable GitHub App routes"* && "${err}" == *"refusing SSH to"* && -z "${ssh}" ]]; then
+    _pass "${ver}: missing route file: warning, and GitHub SSH refused"
+  else
+    _fail "${ver}: missing routes: rc=${rc} ssh=[${ssh}] err=${err}"
+  fi
+  _run "${sh}" "${HOME}/neutral" "${A}" GH_APP_ROUTES_FILE="${BAD_ROUTES}" -- ls-remote "${R_URL}"
+  if [[ "${err}" == *"no usable GitHub App routes"* && "${err}" == *"refusing SSH to"* && -z "${ssh}" ]]; then
+    _pass "${ver}: malformed route file: warning, and routed SSH refused"
+  else
+    _fail "${ver}: malformed routes: rc=${rc} ssh=[${ssh}] err=${err}"
+  fi
+
+  # No change: unrouted owners, other hosts, local paths, Andrew's own shell.
+  _run "${sh}" "${WORKDIR}/unrouted" "${A}" -- fetch
+  _ssh "${ver}: unrouted owner keeps SSH" "twistedmelonman/example.git"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- clone git@github.com:thirdparty/example.git dest
+  _ssh "${ver}: unrouted clone keeps SSH" "thirdparty/example.git"
+  _run "${sh}" "${HOME}/neutral" "${A}" -- ls-remote git@github.com:otherorg/other.git
+  _ssh "${ver}: owner with only a per-repo route: other repos keep SSH" "otherorg/other.git"
+  _run "${sh}" "${WORKDIR}/gitlab" "${A}" -- fetch
+  _ssh "${ver}: non-GitHub host keeps SSH" "gitlab.com"
+  _run "${sh}" "${WORKDIR}/local" "${A}" -- fetch -q
+  if [[ "${rc}" -eq 0 && -z "${ssh}" && "${err}" != *"GitHub App"* ]]; then _pass "${ver}: local path fetch runs"; else _fail "${ver}: local: rc=${rc} err=${err}"; fi
+  _run "${sh}" "${W}" -- fetch
+  if [[ "${ssh}" == *"via=fake-ssh"*"smartwatermelon/super.git"* && "${err}" != *"GitHub App"* ]]; then
+    _pass "${ver}: Andrew's shell: routed repo still SSH, straight to his ssh (no guard)"
+  else
+    _fail "${ver}: human: ssh=[${ssh}] err=${err}"
+  fi
+
+  # Credentials, through the wrapper's real argv order (git credential is offline).
+  _cred_in smartwatermelon/x.git
+  STDIN_FILE="${CRED_IN}" _run "${sh}" "${HOME}/neutral" "${A}" -- credential fill
+  if [[ "${out}" == *"password=${TOK}"* && "${err}" == *"Reading smartwatermelon/x as the GitHub App"* && "${err}" != *"${TOK}"* ]]; then
+    _pass "${ver}: routed owner: App token, and the helper says so on stderr"
+  else
+    _fail "${ver}: fill: out=${out} err=${err}"
+  fi
+  _cred_in smartwatermelon-evil/x.git
+  STDIN_FILE="${CRED_IN}" _run "${sh}" "${HOME}/neutral" "${A}" -- credential fill
+  if [[ "${out}" == *"password=personal"* ]]; then _pass "${ver}: owner prefix stops at the /"; else _fail "${ver}: evil: out=${out}"; fi
+  _cred_in otherorg/tool.git
+  STDIN_FILE="${CRED_IN}" _run "${sh}" "${HOME}/neutral" "${A}" -- credential fill
+  if [[ "${out}" == *"password=${TOK2}"* ]]; then _pass "${ver}: per-repo route gets its own App"; else _fail "${ver}: tool: out=${out}"; fi
+  _cred_in otherorg/other.git
+  STDIN_FILE="${CRED_IN}" _run "${sh}" "${HOME}/neutral" "${A}" -- credential fill
+  if [[ "${out}" == *"password=personal"* ]]; then _pass "${ver}: unrouted repo keeps Andrew's helper"; else _fail "${ver}: other: out=${out}"; fi
+  _cred_in smartwatermelon/x.git $'username=x-access-token\npassword='"${TOK}"
+  STDIN_FILE="${CRED_IN}" _run "${sh}" "${HOME}/neutral" "${A}" -- -c credential.helper=store credential approve
+  if [[ ! -e "${HOME}/.git-credentials" ]]; then
+    _pass "${ver}: caller's -c credential.helper=store cannot persist the App token"
+  else
+    _fail "${ver}: token stored: $(cat "${HOME}/.git-credentials")"
+    rm -f "${HOME}/.git-credentials"
+  fi
+  STDIN_FILE="${CRED_IN}" _run "${sh}" "${HOME}/neutral" "${A}" -- --frobnicate -c credential.helper=store credential approve
+  if [[ "${rc}" -ne 0 && "${err}" == *"may not set credential."* && ! -e "${HOME}/.git-credentials" ]]; then
+    _pass "${ver}: unknown global option plus a credential override is refused"
+  else
+    _fail "${ver}: unknown global: rc=${rc} err=${err}"
+  fi
+  _cred_in smartwatermelon/x.git
+  STDIN_FILE="${CRED_IN}" _run "${sh}" "${HOME}/neutral" "${A}" SHELLOPTS=xtrace -- credential fill
+  if [[ "${out}" == *"password=${TOK}"* && "${err}" != *"${TOK}"* ]]; then
+    _pass "${ver}: exported SHELLOPTS=xtrace does not put the token on stderr"
+  else
+    _fail "${ver}: xtrace: token on stderr or no token: out=${out}"
+  fi
+  _cred_in thirdparty/y.git
+  STDIN_FILE="${CRED_IN}" _run "${sh}" "${HOME}/neutral" "${A}" GH_APP_ROUTES_FILE=/nonexistent -- credential fill
+  if [[ "${out}" != *"password=personal"* ]]; then
+    _pass "${ver}: no route file: no stored personal GitHub credential either"
+  else
+    _fail "${ver}: no routes gave personal: out=${out}"
+  fi
+
+  # Mint failure and offline commands.
+  rm -f "${CACHE_FILE}" "${CACHE_FILE2}"
+  _cred_in smartwatermelon/x.git
+  STDIN_FILE="${CRED_IN}" _run "${sh}" "${HOME}/neutral" "${A}" GIT_ASKPASS="${WORKDIR}/askpass" -- credential fill
+  if [[ "${rc}" -ne 0 && "${err}" == *"[gh-app]"* && "${err}" == *"told us to quit"* && "${out}" != *password=* && ! -s "${ASK_LOG}" ]]; then
+    _pass "${ver}: mint failure: loud error, no other credential, no prompt (helper quit=1)"
+  else
+    _fail "${ver}: mint failure: rc=${rc} out=${out} asked=$(cat "${ASK_LOG}") err=${err}"
+  fi
+  _cred_in smartwatermelon/odd%2Dname.git
+  STDIN_FILE="${CRED_IN}" _run "${sh}" "${HOME}/neutral" "${A}" GIT_ASKPASS="${WORKDIR}/askpass" -- credential fill
+  if [[ "${rc}" -ne 0 && "${err}" == *"does not route to"* && "${out}" != *password=* && ! -s "${ASK_LOG}" ]]; then
+    _pass "${ver}: routed owner path the helper cannot parse: refused, no prompt, no personal credential"
+  else
+    _fail "${ver}: unparseable path: rc=${rc} out=${out} asked=$(cat "${ASK_LOG}") err=${err}"
+  fi
+  _cred_in thirdparty/y.git
+  STDIN_FILE="${CRED_IN}" _run "${sh}" "${HOME}/neutral" "${A}" -- credential fill
+  if [[ "${out}" == *"password=personal"* ]]; then _pass "${ver}: unrouted owner unaffected by the failing mint"; else _fail "${ver}: tp: out=${out}"; fi
+  _run "${sh}" "${W}" "${A}" -- fetch upstream
+  _ssh "${ver}: fetch of an unrouted remote with the mint failing: plain SSH" "thirdparty/example.git"
+  for cmd in "status --short" "log -1 --format=%h" "remote -v" "ls-remote --get-url origin" "submodule status"; do
     read -r -a words <<<"${cmd}"
-    _run "${sh}" "${HOME}/neutral" "${A}" -- -C "${WORKDIR}/routed" "${words[@]}"
-    if [[ "${rc}" -ne 0 && -z "${log}" && "${err}" == *"Failing closed"* ]]; then
-      _pass "${ver}: mint failure refuses ${cmd%% *} (no SSH fallback)"
+    _run "${sh}" "${W}" "${A}" -- "${words[@]}"
+    if [[ "${rc}" -eq 0 && "${err}" != *"[gh-app]"* && -z "${ssh}" ]]; then
+      _pass "${ver}: offline '${cmd}' mints nothing"
     else
-      _fail "${ver}: mint failure ${cmd}: rc=${rc} log=${log} err=${err}"
+      _fail "${ver}: ${cmd}: rc=${rc} err=${err}"
     fi
   done
 done

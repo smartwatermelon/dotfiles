@@ -138,14 +138,6 @@ _git_wrapper_app_push() {
     sub="${args[0]}"
     i=1
   done
-  # Network reads of routed repos go as the App too (dev-env#277); see _git_wrapper_app_read.
-  case "${sub}" in
-    fetch | pull | clone | ls-remote | remote | submodule)
-      _git_wrapper_app_read "${#globals[@]}" ${globals[@]+"${globals[@]}"} "${sub}" ${args[@]+"${args[@]:i}"}
-      return
-      ;;
-    *) ;;
-  esac
   [[ "${sub}" == "push" ]] || return 0
   # The first non-option is the repository; --repo only counts when none is given (git push --help).
   while ((i < n)); do
@@ -275,145 +267,78 @@ _git_wrapper_app_push() {
   echo "[git] Pushing as the GitHub App over HTTPS (gh-app-routes.conf: ${item})." >&2
 }
 
-# An agent's fetch, pull, clone, ls-remote, remote update or submodule update of a routed repo reads as the App (dev-env#277).
+# Every agent git command but a routed push gets the config from gh-app-token.sh git-config (dev-env#277). No argv parsing.
 
-# Args: <n> <n globals> <subcommand> <its args>. Sets the caller's _git_wrapper_push_cfg; leaves it empty if nothing is routed.
+# That maps routed owners' and repos' SSH URLs to HTTPS with an App-only helper; -c config reaches child gits too.
 
-# An explicit URL or path is the only repo read; else every remote.*.url (and submodule URL) is mapped, so no remote parsing.
+# SSH goes through gh-app-token.sh ssh-guard, which refuses a routed repo that some URL spelling kept on SSH.
 
-# Helper, useHttpPath and the reset are scoped to each routed repo's URL: unrouted remotes keep SSH and their own helpers.
-
-# Returns 1 to block: a routed read that cannot be made as the App never falls back to SSH as Andrew.
-_git_wrapper_app_read() {
-  local ng="$1" sub a first="" target="" skip=0 dd=0 vals="" url item repo canon rc got cands="" list="" apps=""
-  local minter="${_git_wrapper_app_minter:-}" top="" helper k j
-  shift
-  local -a globals=("${@:1:ng}") rewrites=() creds=() want_url=() want_canon=()
-  shift "${ng}"
-  sub="$1"
-  shift
-  case "${sub}" in
-    remote | submodule)
-      # Only these contact a remote; remote -v, remote add and the rest stay plain and need no token.
-      for a in "$@"; do
-        [[ "${a}" == -* ]] && continue
-        first="${a}"
-        break
-      done
-      case "${sub} ${first}" in
-        "remote update" | "remote show" | "remote prune" | "submodule update") ;;
-        *) return 0 ;;
-      esac
-      ;;
-    ls-remote)
-      # --get-url only prints the URL: no network, so no token.
-      for a in "$@"; do [[ "${a}" == --get-url ]] && return 0; done
-      ;;
-    *) ;;
-  esac
-  # Options that take their value as the next word, so that value is not read as the repository.
-  case "${sub}" in
-    fetch | pull)
-      vals=" -o -j --server-option --depth --deepen --shallow-since --shallow-exclude --jobs --negotiation-tip --refmap"
-      vals="${vals} --filter --upload-pack --recurse-submodules-default --submodule-prefix -s -X --strategy --strategy-option "
-      ;;
-    ls-remote) vals=" -o --server-option --upload-pack --sort " ;;
-    clone)
-      vals=" -o -b -u -c -j --origin --branch --upload-pack --reference --reference-if-able --separate-git-dir --depth"
-      vals="${vals} --shallow-since --shallow-exclude --config --server-option --filter --template --jobs --bundle-uri --ref-format --revision "
-      ;;
-    *) ;;
-  esac
+# Sets the caller's _git_wrapper_agent_pre (git's global options, then the config) and _git_wrapper_agent_post. 1 blocks.
+_git_wrapper_agent_cfg() {
+  local minter="${_git_wrapper_app_minter:-}" out="" line rc=0 a lc clean=1 skip=0 n=0 guard
+  local -a opts=(-c help.autocorrect=0)
+  _git_wrapper_agent_pre=()
+  _git_wrapper_agent_post=()
+  # Find the end of git's global options: the config goes after the caller's -c, so the caller cannot undo its reset.
   for a in "$@"; do
     if ((skip == 1)); then
       skip=0
+      n=$((n + 1))
       continue
     fi
-    if ((dd == 0)); then
-      case "${a}" in
-        --)
-          dd=1
-          continue
-          ;;
-        -*)
-          [[ "${vals}" == *" ${a} "* ]] && skip=1
-          continue
-          ;;
-        *) ;;
-      esac
-    fi
-    target="${a}"
-    break
+    case "${a}" in
+      -C | -c | --git-dir | --work-tree | --namespace | --config-env | --attr-source | --super-prefix) skip=1 ;;
+      --*=* | -p | --paginate | -P | --no-pager | --bare | --no-replace-objects | --no-lazy-fetch | --no-optional-locks) ;;
+      --no-advice | --literal-pathspecs | --glob-pathspecs | --noglob-pathspecs | --icase-pathspecs) ;;
+      -*)
+        clean=0
+        break
+        ;;
+      *) break ;;
+    esac
+    n=$((n + 1))
   done
-  if [[ "${sub}" == "clone" ]]; then
-    cands="${target}"
-  elif [[ "${sub}" != remote && "${sub}" != submodule && -n "${target}" ]] \
-    && [[ "${target}" == */* || "${target}" == *:* || "${target}" == "." ]] \
-    && ! command git ${globals[@]+"${globals[@]}"} config --get "remote.${target}.url" >/dev/null 2>&1; then
-    cands="${target}"
+  # A push keeps its own path (_git_wrapper_app_push decides it): 2 means run git exactly as called.
+  ((clean == 1 && n < $#)) && [[ "${*:n+1:1}" == "push" ]] && return 2
+  if ((clean == 0 || n >= $#)); then
+    # Unknown global option, or no subcommand: the config goes first, so the caller may set no credential.* at all.
+    for a in "$@"; do
+      lc="$(printf '%s' "${a}" | tr '[:upper:]' '[:lower:]')"
+      if [[ "${lc}" == *credential.* ]]; then
+        echo "[git] ERROR: an agent may not set credential.* on this git command line ('${a}'); refusing." >&2
+        return 1
+      fi
+    done
+    n=0
+  fi
+  _git_wrapper_agent_pre=("${@:1:n}")
+  _git_wrapper_agent_post=("${@:n+1}")
+  if [[ -f "${minter}" ]]; then
+    out="$("${BASH}" "${minter}" git-config)" || rc=$?
   else
-    got="$(command git ${globals[@]+"${globals[@]}"} config --get-regexp '^(remote|submodule)\..*\.url$' 2>/dev/null)" || got=""
-    # submodule update --init reads .gitmodules before the URLs reach .git/config.
-    if [[ "${sub}" == "submodule" ]] && top="$(command git ${globals[@]+"${globals[@]}"} rev-parse --show-toplevel 2>/dev/null)" \
-      && [[ -f "${top}/.gitmodules" ]]; then
-      got="${got}"$'\n'"$(command git config --file "${top}/.gitmodules" --get-regexp '^submodule\..*\.url$' 2>/dev/null)" || true
-    fi
-    while read -r _ url; do
-      [[ -n "${url}" ]] && cands="${cands}${url}"$'\n'
-    done <<<"${got}"
+    echo "[gh-app] App token minter missing (${minter})" >&2
+    rc=3
   fi
-  while IFS= read -r url; do
-    [[ -n "${url}" ]] && _git_wrapper_is_github_url "${url}" && list="${list}${url}"$'\n'
-  done <<<"${cands}"
-  [[ -n "${list}" ]] || return 0
-  if [[ ! -f "${minter}" ]]; then
-    echo "[git] ERROR: App token minter missing (${minter}); cannot tell if this ${sub} is routed. Refusing." >&2
-    return 1
+  if ((rc != 0)); then
+    # Fail closed: no routes, so no stored personal GitHub credential either; ssh-guard refuses GitHub SSH.
+    echo "[git] WARNING: no usable GitHub App routes; this command gets no GitHub credential and no GitHub SSH." >&2
+    opts+=(-c "credential.https://github.com.helper=")
+  else
+    while IFS= read -r line; do
+      [[ -n "${line}" ]] && opts+=(-c "${line}")
+    done <<<"${out}"
   fi
-  while IFS= read -r url; do
-    [[ -z "${url}" ]] && continue
-    rc=0
-    item="$("${BASH}" "${minter}" route "${url}")" || rc=$?
-    ((rc == 1)) && continue
-    if ((rc != 0)); then
-      echo "[git] ERROR: gh-app-routes.conf is malformed for ${url}; refusing to ${sub}." >&2
-      return 1
-    fi
-    if ! repo="$("${BASH}" "${minter}" repo "${url}")"; then
-      echo "[git] ERROR: routed URL ${url} names no github.com repo; refusing to ${sub}." >&2
-      return 1
-    fi
-    canon="https://github.com/${repo}.git"
-    want_url+=("${url}")
-    want_canon+=("${canon}")
-    [[ "${url}" != "${canon}" ]] && rewrites+=(-c "url.${canon}.insteadOf=${url}")
-    case $'\n'"${apps}" in *$'\n'"${item}"$'\n'*) ;; *) apps="${apps}${item}"$'\n' ;; esac
-    k="credential.${canon}"
-    case " ${creds[*]-} " in *" ${k}.useHttpPath=true "*) continue ;; *) ;; esac
-    # Reset first: osxkeychain would answer with a stored personal credential. The helper answers only its own item's repos.
-    helper="!$(printf '%q' "${BASH}") $(printf '%q' "${minter}") git-credential $(printf '%q' "${item}")"
-    creds+=(-c "${k}.helper=" -c "${k}.helper=${helper}" -c "${k}.useHttpPath=true")
-  done <<<"${list}"
-  [[ -n "${apps}" ]] || return 0
-  while IFS= read -r item; do
-    [[ -z "${item}" ]] && continue
-    if ! "${BASH}" "${minter}" ensure "${item}"; then
-      echo "[git] ERROR: this ${sub} reads a repo routed to a GitHub App (gh-app-routes.conf), but no App token could be minted." >&2
-      echo "[git] Failing closed: a routed read never falls back to SSH as Andrew." >&2
-      return 1
-    fi
-  done <<<"${apps}"
-  _git_wrapper_push_cfg=(${rewrites[@]+"${rewrites[@]}"} "${creds[@]}" -c core.askPass=)
-  # Prove the rewrite took: every routed URL must now be its https://github.com URL, or the read would go as Andrew.
-  for ((j = 0; j < ${#want_url[@]}; j += 1)); do
-    got="$(command git ${globals[@]+"${globals[@]}"} "${_git_wrapper_push_cfg[@]}" ls-remote --get-url "${want_url[j]}")" || got=""
-    if [[ "${got}" != "${want_canon[j]}" ]]; then
-      echo "[git] ERROR: routed URL ${want_url[j]} did not rewrite to ${want_canon[j]} (got '${got}'); refusing." >&2
-      _git_wrapper_push_cfg=()
-      return 1
-    fi
-  done
-  echo "[git] Reading as the GitHub App over HTTPS (gh-app-routes.conf: $(printf '%s' "${apps}" | tr '\n' ' '))." >&2
+  _git_wrapper_agent_pre+=("${opts[@]}")
+  guard="env -u SHELLOPTS -u BASHOPTS -u BASH_ENV $(printf '%q' "${BASH}") $(printf '%q' "${minter}") ssh-guard"
+  # A nested agent git (a hook, an alias) already runs under the guard: keep the original ssh it recorded.
+  if [[ "${GIT_SSH_COMMAND:-}" == "${guard}" ]]; then
+    _git_wrapper_ssh_orig="${_GIT_WRAPPER_SSH_ORIG:-}"
+    _git_wrapper_ssh_prog="${_GIT_WRAPPER_SSH_PROG:-}"
+  else
+    _git_wrapper_ssh_orig="${GIT_SSH_COMMAND:-}"
+    _git_wrapper_ssh_prog="${GIT_SSH:-}"
+  fi
+  _git_wrapper_ssh_guard="${guard}"
 }
 
 git() {
@@ -454,9 +379,23 @@ git() {
     return $?
   fi
 
-  # Run the real git command first
-  command git "$@"
-  local git_result=$?
+  # Run the real git command first; an agent's gets the App read config (see _git_wrapper_agent_cfg).
+  local git_result _git_wrapper_cfg_rc=2 _git_wrapper_ssh_orig="" _git_wrapper_ssh_prog="" _git_wrapper_ssh_guard=""
+  local -a _git_wrapper_agent_pre=() _git_wrapper_agent_post=()
+  if [[ -n "${CLAUDECODE:-}${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}" ]]; then
+    _git_wrapper_cfg_rc=0
+    _git_wrapper_agent_cfg "$@" || _git_wrapper_cfg_rc=$?
+    ((_git_wrapper_cfg_rc == 1)) && return 1
+  fi
+  if ((_git_wrapper_cfg_rc == 2)); then
+    command git "$@"
+    git_result=$?
+  else
+    GIT_SSH_COMMAND="${_git_wrapper_ssh_guard}" _GIT_WRAPPER_SSH_ORIG="${_git_wrapper_ssh_orig}" \
+      _GIT_WRAPPER_SSH_PROG="${_git_wrapper_ssh_prog}" command git ${_git_wrapper_agent_pre[@]+"${_git_wrapper_agent_pre[@]}"} \
+      ${_git_wrapper_agent_post[@]+"${_git_wrapper_agent_post[@]}"}
+    git_result=$?
+  fi
 
   # Only proceed if command succeeded and was "git init"
   # Find subcommand, -C flag, and optional directory argument
@@ -610,5 +549,5 @@ git() {
 # HOME-relative path, so any child with a rewritten HOME (the test suite's
 # fixtures, for one) resolves it to nothing and the helper vanishes while the
 # inherited git remains. Same reasoning, and the same fix, as gh-wrapper.sh.
-export -f git _git_wrapper_restore_dir _git_wrapper_slug _git_wrapper_app_push _git_wrapper_app_read _git_wrapper_app_only _git_wrapper_is_github_url # Exported - overrides system git command globally
+export -f git _git_wrapper_restore_dir _git_wrapper_slug _git_wrapper_app_push _git_wrapper_agent_cfg _git_wrapper_app_only _git_wrapper_is_github_url # Exported - overrides system git command globally
 export _git_wrapper_app_minter
