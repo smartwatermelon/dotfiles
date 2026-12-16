@@ -316,7 +316,8 @@ _git_wrapper_agent_cfg() {
   if [[ -f "${minter}" ]]; then
     out="$("${BASH}" "${minter}" git-config)" || rc=$?
   else
-    echo "[gh-app] App token minter missing (${minter})" >&2
+    # The guard is the minter, so no SSH at all can run: fail closed, and say so.
+    echo "[git] WARNING: App token minter missing (${minter}); this command can use no SSH, to any host." >&2
     rc=3
   fi
   if ((rc != 0)); then

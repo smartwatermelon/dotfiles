@@ -38,6 +38,9 @@ unset CLAUDECODE CODEX_THREAD_ID CODEX_SESSION_ID _GIT_WRAPPER_SSH_ORIG _GIT_WRA
 cat >"${HOME}/.gitconfig" <<'GITCONFIG_EOF'
 [credential]
 	helper = "!f() { [ \"$1\" = get ] || exit 0; echo username=me; echo password=personal; }; f"
+[credential "https://github.com/scoped/"]
+	helper = "!f() { [ \"$1\" = get ] || exit 0; echo username=me; echo password=scopedpersonal; }; f"
+	useHttpPath = true
 [alias]
 	fp = fetch --prune
 GITCONFIG_EOF
@@ -106,7 +109,11 @@ export GIT_SSH_COMMAND="${WORKDIR}/fake-ssh"
 DRIVER="${WORKDIR}/driver.sh"
 {
   printf 'source %q\n' "${WRAPPER}"
-  printf 'git "$@"\n'
+  # TEST_MINTER stands in for a broken install whose gh-app-token.sh is gone.
+  cat <<'DRIVER_EOF'
+[[ -n "${TEST_MINTER:-}" ]] && _git_wrapper_app_minter="${TEST_MINTER}"
+git "$@"
+DRIVER_EOF
 } >"${DRIVER}"
 
 # Fixture: smartwatermelon/super has submodule "my mod" (../lib.git), which nests leafdir (../leaf.git). Local bare repos.
@@ -381,6 +388,21 @@ for sh in "${BASHES[@]}"; do
     _pass "${ver}: no route file: no stored personal GitHub credential either"
   else
     _fail "${ver}: no routes gave personal: out=${out}"
+  fi
+  _cred_in scoped/y.git
+  STDIN_FILE="${CRED_IN}" _run "${sh}" "${HOME}/neutral" "${A}" GH_APP_ROUTES_FILE=/nonexistent -- credential fill
+  if [[ "${out}" != *personal* ]]; then
+    _pass "${ver}: no route file: a URL-scoped personal helper is reset too"
+  else
+    _fail "${ver}: scoped personal helper answered: out=${out}"
+  fi
+  STDIN_FILE="${CRED_IN}" _run "${sh}" "${HOME}/neutral" "${A}" -- credential fill
+  if [[ "${out}" == *personal* ]]; then _pass "${ver}: with routes, that scoped helper still answers"; else _fail "${ver}: scoped: out=${out}"; fi
+  _run "${sh}" "${WORKDIR}/gitlab" "${A}" TEST_MINTER="${WORKDIR}/no-such-minter.sh" -- fetch
+  if [[ "${rc}" -ne 0 && "${err}" == *"minter missing"*"no SSH, to any host"* && -z "${ssh}" ]]; then
+    _pass "${ver}: minter missing: no SSH at all, and the warning says so"
+  else
+    _fail "${ver}: minter missing: rc=${rc} ssh=[${ssh}] err=${err}"
   fi
 
   # Mint failure and offline commands.
