@@ -32,8 +32,9 @@ alias gs='git status'
 alias gl='git log --oneline'
 alias gp='git pull'
 alias gc='git commit -m'
-alias my-prs='my_prs'       # open PRs across my orgs (functions.sh)
-alias my-issues='my_issues' # open issues across my orgs (functions.sh)
+alias my-prs='my_prs'                                                                         # open PRs across my orgs (functions.sh)
+alias my-issues='my_issues'                                                                   # open issues across my orgs (functions.sh)
+alias aprs='gh pr list --json number --jq .[].number | xargs -I {} gh pr review {} --approve' # this approves all open PRs in the current repo, so like be careful or something
 
 # Exciting ways of launching Claude Code
 if [[ -f "${HOME}/.local/bin/claude-wrapper" ]]; then
