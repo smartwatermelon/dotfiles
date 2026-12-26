@@ -39,8 +39,11 @@ run() {
   rc=0
   (
     cd "${WORKDIR}" || exit 99
-    [[ "${value}" == "unset" ]] || export NEW_REPO_NOTE="${value}"
-    git "$@"
+    if [[ "${value}" == "unset" ]]; then
+      git "$@"
+    else
+      NEW_REPO_NOTE="${value}" git "$@"
+    fi
   ) >"${OUT}" 2>"${ERR}" || rc=$?
   notes="$(grep -c '^\[new-repo\] Starting a new repo?' "${ERR}" || true)"
 }
@@ -106,8 +109,7 @@ rc=0
     builtin cd "$@" || return
   }
   cd "${WORKDIR}" || exit 99
-  export NEW_REPO_NOTE=1
-  git init -q new5
+  NEW_REPO_NOTE=1 git init -q new5
 ) >"${OUT}" 2>"${ERR}" || rc=$?
 check "exit status" "0" "${rc}"
 notes="$(grep -c '^\[new-repo\]' "${ERR}" || true)"
