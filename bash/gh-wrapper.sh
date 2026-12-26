@@ -1288,6 +1288,46 @@ _gh_wrapper_block_graphql_pr_mutation() {
   return 1
 }
 
+# Before `gh repo create` (alias: new), point a human at the new-repo script. Advice only: stderr, always returns 0.
+
+# NEW_REPO_NOTE: 1 forces it, 0 hides it, else stderr must be a terminal. Text matches git-wrapper.sh.
+
+# Silent for the repo-template template: that is new-repo.sh's own call. Callers sit behind _GH_REVIEW_DONE, so it prints once.
+_gh_wrapper_new_repo_note() {
+  local sub="" subsub="" arg prev="" template
+  case "${NEW_REPO_NOTE:-}" in
+    0) return 0 ;;
+    1) ;;
+    *) [[ -t 2 ]] || return 0 ;;
+  esac
+  _gh_wrapper_find_subcommand "$@"
+  [[ "${sub}" == "repo" && ("${subsub}" == "create" || "${subsub}" == "new") ]] || return 0
+  for arg in "$@"; do
+    [[ "${arg}" == "--" ]] && break
+    # Not -h: for repo create that is --homepage.
+    [[ "${arg}" == "--help" ]] && return 0
+    template=""
+    if [[ "${prev}" == "--template" || "${prev}" == "-p" ]]; then
+      template="${arg}"
+    elif [[ "${arg}" == --template=* ]]; then
+      template="${arg#--template=}"
+    elif [[ "${arg}" == -p?* ]]; then
+      # pflag reads -pX and -p=X as the value X.
+      template="${arg#-p}"
+      template="${template#=}"
+    fi
+    [[ "${template,,}" == "smartwatermelon/repo-template" ]] && return 0
+    prev="${arg}"
+  done
+  {
+    echo "[new-repo] Starting a new repo? The supported path is new-repo.sh, then clone:"
+    echo "[new-repo]   ~/Developer/github-workflows/new-repo.sh <owner>/<name>"
+    echo "[new-repo] Why: https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/new-repo.md"
+    echo "[new-repo] Continuing with gh repo create. Ignore this if you know what you are doing."
+  } >&2 || true
+  return 0
+}
+
 # Hard, mechanical guard: a PR created against a repo outside the two orgs
 # this environment is scoped to (smartwatermelon/nightowlstudiollc) must
 # land as a draft, unconditionally — no AI judgement call, no opt-out flag,
@@ -2576,6 +2616,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     _gh_wrapper_block_bypass "$@" || exit 1
 
     _gh_wrapper_approval_gate "$@" || exit 1
+    _gh_wrapper_new_repo_note "$@"
     if [[ "${_gh_wrapper_help}" != "1" ]]; then
       _gh_wrapper_codex_merge_args=()
       _gh_wrapper_maybe_review strict "$@" || exit 1
@@ -2704,6 +2745,7 @@ else
     _gh_wrapper_block_bypass "$@" || return 1
 
     _gh_wrapper_approval_gate "$@" || return 1
+    _gh_wrapper_new_repo_note "$@"
 
     if [[ "${help}" == "1" ]]; then
       # Set _GH_REVIEW_DONE so the ~/.local/bin/gh wrapper also skips review.
@@ -2793,7 +2835,7 @@ else
   # these too, gh() would break in any subshell that inherits the exported
   # gh but didn't source this file, as functions.sh arranges on purpose.
   # Variables set at source time must stay exported for the same reason.
-  export -f gh _gh_wrapper_block_bypass _gh_wrapper_block_off_org_promotion _gh_wrapper_block_graphql_pr_mutation _gh_wrapper_spec_owner _gh_wrapper_find_subcommand _gh_wrapper_owner_in_org _gh_wrapper_approval_gate _gh_wrapper_api_value_flag _gh_wrapper_api_body_fields _gh_wrapper_api_is_graphql _gh_wrapper_api_graphql_body _gh_wrapper_norm_repo _gh_wrapper_gate_destination _gh_wrapper_dest_exempt _gh_wrapper_cap_kind _gh_wrapper_maybe_review _gh_wrapper_review_script_path _gh_wrapper_sync_identity _gh_wrapper_identity_for_owner _gh_wrapper_owner_token_var _gh_wrapper_find_real_gh _gh_wrapper_resolve_owner _gh_wrapper_resolve_target _gh_wrapper_app_route _gh_wrapper_force_draft_for_off_org _gh_wrapper_add_no_autoplan_label _gh_wrapper_is_beacon_context _gh_wrapper_beacon_dir_is_explicit _gh_wrapper_keyring_login _gh_wrapper_keyring_users _gh_wrapper_resolve_switch_target _gh_wrapper_run_with_scope_hint _gh_wrapper_scope_from_file _gh_wrapper_print_scope_hint _gh_wrapper_redact_argv _gh_wrapper_redact_value _gh_wrapper_scoped_fallback _gh_wrapper_app_only _gh_wrapper_app_only_refuse _gh_wrapper_app_default _gh_wrapper_default_off_host _gh_wrapper_call_is_read _gh_wrapper_api_is_read _gh_wrapper_gql_is_query _gh_wrapper_read_verb _gh_wrapper_check_labels _gh_wrapper_label_repo _gh_wrapper_within_one_edit _gh_wrapper_label_near _gh_wrapper_label_interactive _gh_wrapper_real_gh_selected _gh_wrapper_label_choose
+  export -f gh _gh_wrapper_block_bypass _gh_wrapper_block_off_org_promotion _gh_wrapper_block_graphql_pr_mutation _gh_wrapper_spec_owner _gh_wrapper_find_subcommand _gh_wrapper_owner_in_org _gh_wrapper_approval_gate _gh_wrapper_api_value_flag _gh_wrapper_api_body_fields _gh_wrapper_api_is_graphql _gh_wrapper_api_graphql_body _gh_wrapper_norm_repo _gh_wrapper_gate_destination _gh_wrapper_dest_exempt _gh_wrapper_cap_kind _gh_wrapper_maybe_review _gh_wrapper_review_script_path _gh_wrapper_sync_identity _gh_wrapper_identity_for_owner _gh_wrapper_owner_token_var _gh_wrapper_find_real_gh _gh_wrapper_resolve_owner _gh_wrapper_resolve_target _gh_wrapper_app_route _gh_wrapper_force_draft_for_off_org _gh_wrapper_add_no_autoplan_label _gh_wrapper_is_beacon_context _gh_wrapper_beacon_dir_is_explicit _gh_wrapper_keyring_login _gh_wrapper_keyring_users _gh_wrapper_resolve_switch_target _gh_wrapper_run_with_scope_hint _gh_wrapper_scope_from_file _gh_wrapper_print_scope_hint _gh_wrapper_redact_argv _gh_wrapper_redact_value _gh_wrapper_scoped_fallback _gh_wrapper_app_only _gh_wrapper_app_only_refuse _gh_wrapper_app_default _gh_wrapper_default_off_host _gh_wrapper_call_is_read _gh_wrapper_api_is_read _gh_wrapper_gql_is_query _gh_wrapper_read_verb _gh_wrapper_check_labels _gh_wrapper_label_repo _gh_wrapper_within_one_edit _gh_wrapper_label_near _gh_wrapper_label_interactive _gh_wrapper_real_gh_selected _gh_wrapper_label_choose _gh_wrapper_new_repo_note
   # The exported path helper reads _gh_wrapper_review_script with no default; CLAUDECODE ignores it.
   export _gh_wrapper_review_script GH_WRAPPER_BEACON_DIR _GH_WRAPPER_BEACON_DIR_DEFAULT _gh_wrapper_app_minter _gh_wrapper_real_self _GH_WRAPPER_NO_AUTOPLAN_REPOS
 fi

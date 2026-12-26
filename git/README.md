@@ -276,6 +276,21 @@ Before it hands over to the template hook, the delegate runs the [lockfile reins
 
 **Tests**: `bash/tests/test-post-checkout-gitignore.sh` drives real `git clone`, `git checkout -b`, and worktree creation through the hook and asserts each guard plus the exit code; `bash/tests/test-post-checkout-hookspath.sh` covers delegate resolution via `core.hooksPath`.
 
+### New-repo note (`git init` and `gh repo create`)
+
+This is not a hook. `bash/git-wrapper.sh` and `bash/gh-wrapper.sh` print a short note on stderr when you start a repo by hand. It points at the supported way: run `~/Developer/github-workflows/new-repo.sh <owner>/<name>`, then clone ([runbook](https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/new-repo.md)).
+
+**Why**: the global hooks block commits and pushes on `main`. A repo started with a bare `git init` can't get its first `main` commit to GitHub.
+
+**Behavior**:
+
+- The note never blocks or prompts. It doesn't change stdout or the exit status.
+- It prints only when stderr is a terminal. `NEW_REPO_NOTE=1` forces it and `NEW_REPO_NOTE=0` hides it.
+- `git init` stays silent on a repo that already has an `origin` or a commit.
+- `gh repo create` stays silent when the template is `smartwatermelon/repo-template`, because that is the script's own call.
+
+**Tests**: `bash/tests/test-git-wrapper-new-repo-note.sh` and `bash/tests/test-gh-wrapper-new-repo-note.sh`.
+
 ### post-merge, post-rewrite and post-checkout: lockfile reinstall
 
 **Purpose**: Brings `node_modules` up to date when a pull, merge, rebase or branch switch changes the repo's top-level lockfile (smartwatermelon/dotfiles#520).
