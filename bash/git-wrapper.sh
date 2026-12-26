@@ -342,6 +342,34 @@ _git_wrapper_agent_cfg() {
   _git_wrapper_ssh_guard="${guard}"
 }
 
+# After a successful `git init`, point a human at the new-repo script: hooks block the first commit and push on main.
+
+# Advice only, on stderr, always returns 0. NEW_REPO_NOTE: 1 forces it, 0 hides it, else stderr must be a terminal.
+
+# Runs inside the new repo. Silent on a re-init (an origin, or any commit). Text matches gh-wrapper.sh.
+_git_wrapper_new_repo_note() {
+  local commit=""
+  case "${NEW_REPO_NOTE:-}" in
+    0) return 0 ;;
+    1) ;;
+    *) [[ -t 2 ]] || return 0 ;;
+  esac
+  if command git config --get remote.origin.url >/dev/null 2>&1; then
+    return 0
+  fi
+  # Any ref, not just HEAD: a repo on an unborn branch can still have history. If unreadable, stay silent.
+  if ! commit="$(command git rev-list -n 1 --all 2>/dev/null)" || [[ -n "${commit}" ]]; then
+    return 0
+  fi
+  {
+    echo "[new-repo] Starting a new repo? The supported path is new-repo.sh, then clone:"
+    echo "[new-repo]   ~/Developer/github-workflows/new-repo.sh <owner>/<name>"
+    echo "[new-repo] Why: https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/new-repo.md"
+    echo "[new-repo] git init ran as asked. Ignore this if you know what you are doing."
+  } >&2 || true
+  return 0
+}
+
 git() {
   # Guard against recursive calls
   if [[ -n "${_GIT_WRAPPER_ACTIVE:-}" ]]; then
@@ -537,6 +565,9 @@ git() {
         echo "Warning: post-checkout hook execution failed" >&2
       fi
     fi
+
+    # Last, so the hook's own output does not bury it
+    _git_wrapper_new_repo_note
   fi
 
   return "${git_result}"
@@ -550,5 +581,5 @@ git() {
 # HOME-relative path, so any child with a rewritten HOME (the test suite's
 # fixtures, for one) resolves it to nothing and the helper vanishes while the
 # inherited git remains. Same reasoning, and the same fix, as gh-wrapper.sh.
-export -f git _git_wrapper_restore_dir _git_wrapper_slug _git_wrapper_app_push _git_wrapper_agent_cfg _git_wrapper_app_only _git_wrapper_is_github_url # Exported - overrides system git command globally
+export -f git _git_wrapper_restore_dir _git_wrapper_slug _git_wrapper_app_push _git_wrapper_agent_cfg _git_wrapper_app_only _git_wrapper_is_github_url _git_wrapper_new_repo_note # Exported - overrides system git command globally
 export _git_wrapper_app_minter
