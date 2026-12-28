@@ -667,7 +667,35 @@ _npm_update() {
   _notif "Updating npm packages..."
   echo "=== npm update ${timestamp} ===" | _update_log
 
-  output=$(npm update -g --verbose 2>&1)
+  # Named, never bare: a bare update also updates npm, which Homebrew owns,
+  # and that breaks the link step of the next node upgrade.
+  local listing ls_result
+  listing=$(npm ls -g --depth=0 --parseable 2>&1)
+  ls_result=$?
+  [[ "${ls_result}" -eq 0 ]] || echo "${listing}" | _update_log
+
+  local line name
+  local -a packages=()
+  while IFS= read -r line; do
+    [[ "${line}" == /*/node_modules/* ]] || continue
+    name="${line##*/node_modules/}"
+    [[ "${name}" == "npm" ]] && continue
+    packages+=("${name}")
+  done <<<"${listing}"
+
+  # `npm ls` also exits non-zero for a tree with problems that it still lists.
+  if [[ "${ls_result}" -ne 0 ]] && ((${#packages[@]} == 0)); then
+    _notif "npm update failed: could not list global packages (exit ${ls_result})"
+    return "${ls_result}"
+  fi
+
+  if ((${#packages[@]} == 0)); then
+    echo "no global npm packages to update" | _update_log
+    _notif "npm update: no global packages"
+    return 0
+  fi
+
+  output=$(npm update -g --verbose "${packages[@]}" 2>&1)
   result=$?
   echo "${output}" | _update_log
 
